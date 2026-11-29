@@ -496,39 +496,71 @@ def parse_kb_response(payload):
 
 
 def local_kb_fallback(query, top_k=5):
-    """Offline-first keyword search that runs alongside the CFA vector store."""
-    guidelines_file = "clinical_guidelines.txt"
+    """Offline-first fallback: searches the local NSTG JSON file."""
+    guidelines_file = "nigeria_clinical_guidelines_2022.json"
     if not os.path.exists(guidelines_file):
         return []
     
     try:
         with open(guidelines_file, 'r', encoding='utf-8') as f:
-            text = f.read()
+            data = json.load(f)
         
-        # Split into chunks by paragraphs (double newlines)
-        chunks = [c.strip() for c in text.split('\n\n') if len(c.strip()) > 50]
+        # Clean up trailing spaces in JSON keys (the file has keys like "condition_name ")
+        for item in data:
+            for key in list(item.keys()):
+                item[key.strip()] = item.pop(key)
+
         query_words = set(query.lower().split())
         scored_chunks = []
         
-        for i, chunk in enumerate(chunks):
-            chunk_words = set(chunk.lower().split())
-            # Simple keyword overlap scoring
+        for i, condition in enumerate(data):
+            # Extract relevant fields
+            name = condition.get("condition_name", "")
+            intro = condition.get("introduction", "")
+            
+            # Flatten clinical features
+            features = []
+            for f in condition.get("clinical_features", []):
+                if isinstance(f, dict):
+                    features.extend(f.get("features", []))
+                elif isinstance(f, str):
+                    features.append(f)
+            features_text = " ".join([str(ft) for ft in features])
+            
+            # Flatten treatment (non-drug, drug, supportive)
+            treatment = condition.get("treatment", {})
+            treatment_text = " ".join([
+                " ".join([str(t) for t in treatment.get("non_drug", [])]),
+                " ".join([str(t) for t in treatment.get("drug", [])]),
+                " ".join([str(t) for t in treatment.get("supportive_measures", [])])
+            ])
+            
+            # Combine everything for searching
+            full_text = f"{name} {intro} {features_text} {treatment_text}"
+            
+            # Keyword overlap scoring
+            chunk_words = set(full_text.lower().split())
             overlap = len(query_words.intersection(chunk_words))
+            
             if overlap > 0:
-                # Normalize score to 0.0 - 1.0 range to compete fairly with CFA cosine similarity scores
-                normalized_score = min(overlap / 4.0, 1.0) 
+                normalized_score = min(overlap / 4.0, 1.0)
+                
+                # Create a clean, readable snippet for the LLM
+                snippet = f"Condition: {name}\nIntro: {intro}\nClinical Features: {features_text}\nTreatment: {treatment_text}"
+                
                 scored_chunks.append({
-                    "text": chunk[:1200],
-                    "source": "Local Guidelines (Offline)",
+                    "text": snippet[:1200], # Truncate to fit context limits
+                    "source": "NSTG 2022 (Local JSON)",
                     "score": normalized_score,
-                    "file_id": f"local_chunk_{i}"
+                    "file_id": f"json_chunk_{i}"
                 })
         
-        # Sort by highest keyword overlap and return top candidates
+        # Sort by highest keyword overlap and return top_k
         scored_chunks.sort(key=lambda x: x["score"], reverse=True)
         return scored_chunks[:top_k]
+        
     except Exception as e:
-        logger.error(f"Local KB fallback failed: {e}")
+        logger.error(f"Local JSON KB fallback failed: {e}")
         return []
 
 
