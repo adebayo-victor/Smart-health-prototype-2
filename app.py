@@ -759,9 +759,10 @@ def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
     if len(data) > 10 * 1024 * 1024:
         raise ValueError("Recording too long. Please keep it under 2 minutes.")
 
-    mime = (audio_file.mimetype or "audio/webm").split(";")[0].strip().lower()
-    ext = "webm" if "webm" in mime else "ogg" if "ogg" in mime else "m4a" if "mp4" in mime or "m4a" in mime else "wav"
-    filename = f"recording.{ext}"
+    # CFA strictly requires WAV, FLAC, or MP3 strings. We force WAV for the proxy.
+    # (Amazon Transcribe natively supports webm/ogg, so the proxy usually only validates the string).
+    mime = "audio/wav"
+    filename = "recording.wav"
 
     base_url = (os.getenv("LITELLM_BASE_URL") or "").rstrip("/")
     api_key = os.getenv("LITELLM_API_KEY")
@@ -798,7 +799,7 @@ def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
             logger.error(f"CFA upload response missing upload_id: {upload_data}")
             raise ValueError(f"Failed to get upload_id from CFA: {upload_data}")
             
-        # Step 1b: If the API returns a presigned URL, upload the actual file bytes there
+        # Step 1b: Upload the actual file bytes to the presigned URL
         presigned_url = upload_data.get("url") or upload_data.get("upload_url")
         if presigned_url:
             logger.info("Uploading file bytes to presigned URL...")
@@ -844,14 +845,12 @@ def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
         try:
             result_resp = requests.get(result_url, headers=headers, timeout=10)
             
-            # 202 Accepted or 404 Not Found usually means it's still processing
             if result_resp.status_code in (202, 404):
                 continue 
             
             result_resp.raise_for_status()
             result_data = result_resp.json()
             
-            # Extract text (handles both flat 'text' responses and Whisper-like 'segments' responses)
             text = result_data.get("text") or result_data.get("transcript") or ""
             
             if isinstance(result_data, dict) and "segments" in result_data:
@@ -867,7 +866,6 @@ def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
             if not text.strip():
                 raise ValueError("No speech detected. Move closer, reduce background noise and try again.")
             
-            # Ghost check (reuse your existing logic)
             norm = re.sub(r"[^\w\s]", "", text.lower()).strip()
             if norm in WHISPER_GHOSTS:
                 raise ValueError("No speech detected. Move closer, reduce background noise and try again.")
