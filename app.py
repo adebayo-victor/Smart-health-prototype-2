@@ -495,51 +495,123 @@ def parse_kb_response(payload):
     return out
 
 
+def local_kb_fallback(query, top_k=5):
+    """Offline-first keyword search that runs alongside the CFA vector store."""
+    guidelines_file = "clinical_guidelines.txt"
+    if not os.path.exists(guidelines_file):
+        return []
+    
+    try:
+        with open(guidelines_file, 'r', encoding='utf-8') as f:
+            text = f.read()
+        
+        # Split into chunks by paragraphs (double newlines)
+        chunks = [c.strip() for c in text.split('\n\n') if len(c.strip()) > 50]
+        query_words = set(query.lower().split())
+        scored_chunks = []
+        
+        for i, chunk in enumerate(chunks):
+            chunk_words = set(chunk.lower().split())
+            # Simple keyword overlap scoring
+            overlap = len(query_words.intersection(chunk_words))
+            if overlap > 0:
+                # Normalize score to 0.0 - 1.0 range to compete fairly with CFA cosine similarity scores
+                normalized_score = min(overlap / 4.0, 1.0) 
+                scored_chunks.append({
+                    "text": chunk[:1200],
+                    "source": "Local Guidelines (Offline)",
+                    "score": normalized_score,
+                    "file_id": f"local_chunk_{i}"
+                })
+        
+        # Sort by highest keyword overlap and return top candidates
+        scored_chunks.sort(key=lambda x: x["score"], reverse=True)
+        return scored_chunks[:top_k]
+    except Exception as e:
+        logger.error(f"Local KB fallback failed: {e}")
+        return []
+
+
 def kb_search(query, top_k=5):
-    """Best-effort guideline search. Never raises; cache key is a normalised query."""
+    """Hybrid guideline search: Combines CFA vector store results WITH local offline file results."""
     try:
         q = re.sub(r"\s+", " ", str(query or "")).strip()
         if not q:
             return []
         key = q.casefold()
+        
+        # Check cache first
         cached = _cache_get(_KB_CACHE, key)
         if cached is not None:
             return [dict(x) for x in cached]
+            
+        all_passages = []
+        seen_texts = set()  # For deduplication
+        
+        # ==========================================
+        # 1. Try CFA Vector Store (Semantic Search)
+        # ==========================================
         store_id = (os.getenv("KNOWLEDGE_BASE_ID") or "").strip()
         base = (os.getenv("KNOWLEDGE_BASE_URL") or os.getenv("LITELLM_BASE_URL") or "").strip().rstrip("/")
         bearer = (os.getenv("KNOWLEDGE_BASE_KEY") or os.getenv("LITELLM_API_KEY") or "").strip()
-        if not store_id or not base or not bearer:
-            logger.info("Guideline RAG disabled or incompletely configured.")
-            return []
-        # LiteLLM deployments commonly expose the OpenAI-compatible endpoint under /v1.
-        root = base if re.search(r"/v1$", base, re.I) else base + "/v1"
-        url = f"{root}/vector_stores/{store_id}/search"
-        response = requests.post(url, headers={"Authorization": f"Bearer {bearer}",
-            "Content-Type": "application/json"}, json={"query": q, "max_num_results": max(1, min(int(top_k), 5))}, timeout=12)
-        if response.status_code != 200:
-            logger.warning("Knowledge-base search returned HTTP %s.", response.status_code)
-            return []
-        try:
-            payload = response.json()
-        except Exception:
-            payload = response.text
-        passages = parse_kb_response(payload)[:max(1, min(int(top_k), 5))]
-        total = 0; limited = []
-        for item in passages:
+        
+        if store_id and base and bearer:
+            try:
+                root = base if re.search(r"/v1$", base, re.I) else base + "/v1"
+                url = f"{root}/vector_stores/{store_id}/search"
+                response = requests.post(
+                    url, 
+                    headers={"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"}, 
+                    json={"query": q, "max_num_results": top_k}, 
+                    timeout=12
+                )
+                
+                if response.status_code == 200:
+                    payload = response.json()
+                    cfa_passages = parse_kb_response(payload)[:top_k]
+                    
+                    for item in cfa_passages:
+                        # Normalize first 200 chars for deduplication check
+                        norm_text = re.sub(r"\s+", " ", item["text"]).strip()[:200]
+                        if norm_text and norm_text not in seen_texts:
+                            seen_texts.add(norm_text)
+                            all_passages.append(item)
+            except Exception as e:
+                logger.warning(f"CFA KB search failed ({e}). Continuing with local search.")
+        
+        # ==========================================
+        # 2. ALWAYS Run Local Fallback (Keyword Search) & Merge
+        # ==========================================
+        local_passages = local_kb_fallback(q, top_k)
+        for item in local_passages:
+            norm_text = re.sub(r"\s+", " ", item["text"]).strip()[:200]
+            if norm_text and norm_text not in seen_texts:
+                seen_texts.add(norm_text)
+                all_passages.append(item)
+        
+        # ==========================================
+        # 3. Sort Combined Results by Score (Descending)
+        # ==========================================
+        all_passages.sort(key=lambda x: float(x.get("score", 0)), reverse=True)
+        
+        # ==========================================
+        # 4. Apply Context Length Limits and Cache
+        # ==========================================
+        limited = []
+        total = 0
+        for item in all_passages[:top_k]:
             remaining = _KB_CONTEXT_MAX - total
-            if remaining <= 0: break
+            if remaining <= 0: 
+                break
             item["text"] = item["text"][:min(1200, remaining)]
             total += len(item["text"])
             limited.append(item)
+            
         _cache_put(_KB_CACHE, key, limited)
-        while len(_KB_CACHE) > _KB_CACHE_MAX:
-            _KB_CACHE.popitem(last=False)
         return [dict(x) for x in limited]
-    except requests.Timeout:
-        logger.warning("Knowledge-base search timed out.")
-        return []
+
     except Exception:
-        logger.exception("Knowledge-base search failed; continuing without guidelines.")
+        logger.exception("Knowledge-base search failed entirely; continuing without guidelines.")
         return []
 
 
