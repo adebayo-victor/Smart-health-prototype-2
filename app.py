@@ -760,7 +760,6 @@ def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
         raise ValueError("Recording too long. Please keep it under 2 minutes.")
 
     # CFA strictly requires WAV, FLAC, or MP3 strings. We force WAV for the proxy.
-    # (Amazon Transcribe natively supports webm/ogg, so the proxy usually only validates the string).
     mime = "audio/wav"
     filename = "recording.wav"
 
@@ -803,12 +802,19 @@ def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
         presigned_url = upload_data.get("url") or upload_data.get("upload_url")
         if presigned_url:
             logger.info("Uploading file bytes to presigned URL...")
+            
+            # AWS requires EXACTLY the headers that were signed. 
+            # The CFA backend signed: content-length, content-type, host, if-none-match
             put_resp = requests.put(
                 presigned_url,
                 data=data,
-                headers={"Content-Type": mime},
+                headers={
+                    "Content-Type": mime,
+                    "if-none-match": ""  # Required to match the AWS signature
+                },
                 timeout=60
             )
+            
             if put_resp.status_code >= 400:
                 logger.error(f"CFA presigned URL upload failed: {put_resp.text}")
                 raise ValueError("Could not upload audio bytes to presigned URL.")
