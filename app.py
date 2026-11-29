@@ -752,7 +752,7 @@ def _prompt_echo_detected(text, prompt):
 
 
 def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
-    """CFA Sandbox asynchronous transcription with smart format fallbacks and detailed error logging."""
+    """CFA Sandbox asynchronous transcription using the 2-step presigned URL upload flow."""
     data = audio_file.read()
     if len(data) < MIN_AUDIO_BYTES:
         raise ValueError("Recording too short. Hold the button and speak clearly.")
@@ -773,51 +773,45 @@ def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
     upload_url = f"{base_url}/v1/audio/uploads"
     upload_id = None
 
-    # Step 1: Upload audio to get an upload_id
+    # Step 1: Register the upload metadata to get an upload_id and presigned URL
     try:
-        # Attempt 1: Standard multipart/form-data (OpenAI compatible)
+        payload = {
+            "filename": filename,
+            "content_type": mime,
+            "content_length": len(data)
+        }
         upload_resp = requests.post(
             upload_url,
-            headers=headers,
-            files={"file": (filename, data, mime)},
+            headers={**headers, "Content-Type": "application/json"},
+            json=payload,
             timeout=30
         )
         
-        # Attempt 2: If 422, the API strictly requires application/json with base64
-        if upload_resp.status_code == 422:
-            logger.warning("Multipart upload failed with 422. Trying JSON base64 fallbacks...")
-            b64_data = base64.b64encode(data).decode("utf-8")
-            
-            # Try a few common payload structures for LiteLLM/CFA JSON uploads
-            payloads_to_try = [
-                {"file": b64_data, "filename": filename},
-                {"audio": b64_data, "filename": filename},
-                {"file": f"data:{mime};base64,{b64_data}", "filename": filename},
-                {"data": b64_data, "purpose": "transcription"}
-            ]
-            
-            for payload in payloads_to_try:
-                upload_resp = requests.post(
-                    upload_url,
-                    headers={**headers, "Content-Type": "application/json"},
-                    json=payload,
-                    timeout=30
-                )
-                if upload_resp.status_code != 422:
-                    logger.info(f"Successfully uploaded using payload keys: {list(payload.keys())}")
-                    break  # Found a working format!
-                    
-        # If it's still 422 (or another error), log the EXACT response to help debug
         if upload_resp.status_code >= 400:
-            logger.error(f"CFA audio upload failed with status {upload_resp.status_code}. Response body: {upload_resp.text}")
-            raise ValueError(f"Could not upload audio. Server responded: {upload_resp.text}")
+            logger.error(f"CFA audio upload registration failed: {upload_resp.text}")
+            raise ValueError(f"Could not register audio upload. Server responded: {upload_resp.text}")
             
         upload_data = upload_resp.json()
         upload_id = upload_data.get("upload_id") or upload_data.get("id")
+        
         if not upload_id:
             logger.error(f"CFA upload response missing upload_id: {upload_data}")
             raise ValueError(f"Failed to get upload_id from CFA: {upload_data}")
             
+        # Step 1b: If the API returns a presigned URL, upload the actual file bytes there
+        presigned_url = upload_data.get("url") or upload_data.get("upload_url")
+        if presigned_url:
+            logger.info("Uploading file bytes to presigned URL...")
+            put_resp = requests.put(
+                presigned_url,
+                data=data,
+                headers={"Content-Type": mime},
+                timeout=60
+            )
+            if put_resp.status_code >= 400:
+                logger.error(f"CFA presigned URL upload failed: {put_resp.text}")
+                raise ValueError("Could not upload audio bytes to presigned URL.")
+                
     except requests.exceptions.RequestException as e:
         logger.error(f"CFA audio upload request failed: {e}")
         raise ValueError("Could not upload audio to transcription service.")
@@ -885,71 +879,6 @@ def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
             continue
     
     raise ValueError("Transcription timed out. The service is taking too long, please try again.")
-
-    # Step 2: Start the Transcription Job
-    lang_code = "en-GB" if language == "en" else ("ha" if language == "ha" else "en-GB")
-    job_url = f"{base_url}/transcribe/StartTranscriptionJob"
-    try:
-        job_resp = requests.post(
-            job_url,
-            headers={**headers, "Content-Type": "application/json"},
-            json={"upload_id": upload_id, "LanguageCode": lang_code},
-            timeout=30
-        )
-        job_resp.raise_for_status()
-        job_data = job_resp.json()
-        job_id = job_data.get("job_id") or job_data.get("id") or job_data.get("transcription_job_id")
-        if not job_id:
-            raise ValueError(f"Failed to get job_id from CFA: {job_data}")
-    except requests.exceptions.RequestException as e:
-        logger.error(f"CFA start transcription job failed: {e}")
-        raise ValueError("Could not start transcription job.")
-
-    # Step 3: Poll for the Result
-    result_url = f"{base_url}/v1/audio/transcription-jobs/{job_id}/result"
-    max_retries = 30  # Poll for up to 60 seconds (2s * 30)
-    
-    for attempt in range(max_retries):
-        time.sleep(2)
-        try:
-            result_resp = requests.get(result_url, headers=headers, timeout=10)
-            
-            # 202 Accepted or 404 Not Found usually means it's still processing
-            if result_resp.status_code in (202, 404):
-                continue 
-            
-            result_resp.raise_for_status()
-            result_data = result_resp.json()
-            
-            # Extract text (handles both flat 'text' responses and Whisper-like 'segments' responses)
-            text = result_data.get("text") or result_data.get("transcript") or ""
-            
-            if isinstance(result_data, dict) and "segments" in result_data:
-                kept = []
-                for s in result_data.get("segments", []):
-                    no_speech = s.get("no_speech_prob", 0.0) or 0.0
-                    logprob = s.get("avg_logprob", 0.0) or 0.0
-                    if no_speech > 0.6 and logprob < -1.0:
-                        continue
-                    kept.append((s.get("text", "") or "").strip())
-                text = " ".join(t for t in kept if t).strip()
-
-            if not text.strip():
-                raise ValueError("No speech detected. Move closer, reduce background noise and try again.")
-            
-            # Ghost check (reuse your existing logic)
-            norm = re.sub(r"[^\w\s]", "", text.lower()).strip()
-            if norm in WHISPER_GHOSTS:
-                raise ValueError("No speech detected. Move closer, reduce background noise and try again.")
-            
-            return text.strip()
-            
-        except requests.exceptions.RequestException as e:
-            logger.warning(f"CFA poll attempt {attempt+1} failed: {e}")
-            continue
-    
-    raise ValueError("Transcription timed out. The service is taking too long, please try again.")
-
 
 def speak(text, lang="en"):
     key = (lang, text)
