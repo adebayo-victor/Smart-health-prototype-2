@@ -820,6 +820,87 @@ def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
             result_resp = requests.get(result_url, headers=headers, timeout=10)
             
             # 202 Accepted or 404 Not Found usually means it's still processing
+          def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
+    """CFA Sandbox asynchronous transcription with synchronous polling and format fallback."""
+    data = audio_file.read()
+    if len(data) < MIN_AUDIO_BYTES:
+        raise ValueError("Recording too short. Hold the button and speak clearly.")
+    if len(data) > 10 * 1024 * 1024:
+        raise ValueError("Recording too long. Please keep it under 2 minutes.")
+
+    mime = (audio_file.mimetype or "audio/webm").split(";")[0].strip().lower()
+    ext = "webm" if "webm" in mime else "ogg" if "ogg" in mime else "m4a" if "mp4" in mime or "m4a" in mime else "wav"
+    filename = f"recording.{ext}"
+
+    base_url = (os.getenv("LITELLM_BASE_URL") or "").rstrip("/")
+    api_key = os.getenv("LITELLM_API_KEY")
+    
+    if not base_url or not api_key:
+        raise ValueError("LITELLM_BASE_URL and LITELLM_API_KEY must be set for CFA transcription.")
+
+    headers = {"Authorization": f"Bearer {api_key}"}
+    upload_url = f"{base_url}/v1/audio/uploads"
+    upload_id = None
+
+    # Step 1: Upload audio to get an upload_id
+    try:
+        # Attempt 1: Standard multipart/form-data (OpenAI compatible)
+        upload_resp = requests.post(
+            upload_url,
+            headers=headers,
+            files={"file": (filename, data, mime)},
+            timeout=30
+        )
+        
+        # Attempt 2: If 422, the API strictly requires application/json with base64 (as per CFA spec)
+        if upload_resp.status_code == 422:
+            b64_data = base64.b64encode(data).decode("utf-8")
+            upload_resp = requests.post(
+                upload_url,
+                headers={**headers, "Content-Type": "application/json"},
+                json={"file": b64_data, "filename": filename, "purpose": "transcription"},
+                timeout=30
+            )
+            
+        upload_resp.raise_for_status()
+        upload_data = upload_resp.json()
+        upload_id = upload_data.get("upload_id") or upload_data.get("id")
+        if not upload_id:
+            raise ValueError(f"Failed to get upload_id from CFA: {upload_data}")
+            
+    except requests.exceptions.RequestException as e:
+        logger.error(f"CFA audio upload failed: {e}")
+        raise ValueError("Could not upload audio to transcription service.")
+
+    # Step 2: Start the Transcription Job
+    lang_code = "en-GB" if language == "en" else ("ha" if language == "ha" else "en-GB")
+    job_url = f"{base_url}/transcribe/StartTranscriptionJob"
+    try:
+        job_resp = requests.post(
+            job_url,
+            headers={**headers, "Content-Type": "application/json"},
+            json={"upload_id": upload_id, "LanguageCode": lang_code},
+            timeout=30
+        )
+        job_resp.raise_for_status()
+        job_data = job_resp.json()
+        job_id = job_data.get("job_id") or job_data.get("id") or job_data.get("transcription_job_id")
+        if not job_id:
+            raise ValueError(f"Failed to get job_id from CFA: {job_data}")
+    except requests.exceptions.RequestException as e:
+        logger.error(f"CFA start transcription job failed: {e}")
+        raise ValueError("Could not start transcription job.")
+
+    # Step 3: Poll for the Result
+    result_url = f"{base_url}/v1/audio/transcription-jobs/{job_id}/result"
+    max_retries = 30  # Poll for up to 60 seconds (2s * 30)
+    
+    for attempt in range(max_retries):
+        time.sleep(2)
+        try:
+            result_resp = requests.get(result_url, headers=headers, timeout=10)
+            
+            # 202 Accepted or 404 Not Found usually means it's still processing
             if result_resp.status_code in (202, 404):
                 continue 
             
