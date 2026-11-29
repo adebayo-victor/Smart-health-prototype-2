@@ -496,7 +496,7 @@ def parse_kb_response(payload):
 
 
 def local_kb_fallback(query, top_k=5):
-    """Offline-first fallback: searches the local NSTG JSON file."""
+    """Offline-first fallback: searches the local NSTG JSON file with fuzzy/partial matching."""
     guidelines_file = "nigeria_clinical_guidelines_2022.json"
     if not os.path.exists(guidelines_file):
         return []
@@ -505,57 +505,102 @@ def local_kb_fallback(query, top_k=5):
         with open(guidelines_file, 'r', encoding='utf-8') as f:
             data = json.load(f)
         
-        # Clean up trailing spaces in JSON keys (the file has keys like "condition_name ")
+        # Clean up trailing spaces in JSON keys and values
+        cleaned_data = []
         for item in data:
-            for key in list(item.keys()):
-                item[key.strip()] = item.pop(key)
-
-        query_words = set(query.lower().split())
+            clean_item = {}
+            for key, value in item.items():
+                clean_key = key.strip()
+                if isinstance(value, str):
+                    clean_item[clean_key] = value.strip()
+                else:
+                    clean_item[clean_key] = value
+            cleaned_data.append(clean_item)
+        
+        query_lower = query.lower().strip()
+        query_words = set(query_lower.split())
         scored_chunks = []
         
-        for i, condition in enumerate(data):
-            # Extract relevant fields
+        for i, condition in enumerate(cleaned_data):
             name = condition.get("condition_name", "")
+            slug = condition.get("condition_slug", "")
             intro = condition.get("introduction", "")
             
             # Flatten clinical features
-            features = []
+            features_list = []
             for f in condition.get("clinical_features", []):
                 if isinstance(f, dict):
-                    features.extend(f.get("features", []))
+                    features_list.extend([str(ft).strip() for ft in f.get("features", []) if ft])
                 elif isinstance(f, str):
-                    features.append(f)
-            features_text = " ".join([str(ft) for ft in features])
+                    features_list.append(f.strip())
+            features_text = " ".join(features_list)
             
-            # Flatten treatment (non-drug, drug, supportive)
+            # Flatten treatment
             treatment = condition.get("treatment", {})
-            treatment_text = " ".join([
-                " ".join([str(t) for t in treatment.get("non_drug", [])]),
-                " ".join([str(t) for t in treatment.get("drug", [])]),
-                " ".join([str(t) for t in treatment.get("supportive_measures", [])])
-            ])
+            treatment_parts = []
+            for section in ["non_drug", "drug", "supportive_measures"]:
+                items = treatment.get(section, [])
+                if isinstance(items, list):
+                    treatment_parts.extend([str(t).strip() for t in items if t])
+                elif isinstance(items, str) and items:
+                    treatment_parts.append(items.strip())
+            treatment_text = " ".join(treatment_parts)
+            
+            # Also search differential diagnoses and complications for symptom keywords
+            diff_dx = " ".join([str(d) for d in condition.get("differential_diagnoses", []) if d])
+            complications = " ".join([str(c) for c in condition.get("complications", []) if c])
             
             # Combine everything for searching
-            full_text = f"{name} {intro} {features_text} {treatment_text}"
+            full_text = f"{name} {slug} {intro} {features_text} {treatment_text} {diff_dx} {complications}"
+            full_text_lower = full_text.lower()
             
-            # Keyword overlap scoring
-            chunk_words = set(full_text.lower().split())
-            overlap = len(query_words.intersection(chunk_words))
+            # SCORING LOGIC:
+            score = 0.0
             
-            if overlap > 0:
-                normalized_score = min(overlap / 4.0, 1.0)
+            # 1. Exact or partial match on condition name (HUGE boost)
+            if query_lower in name.lower() or name.lower() in query_lower:
+                score += 5.0  # Strong boost for name match
+            elif any(qw in name.lower() for qw in query_words if len(qw) > 3):
+                score += 3.0  # Partial word match in name
+            
+            # 2. Keyword overlap with partial/contains matching
+            chunk_words = set(full_text_lower.split())
+            exact_overlap = len(query_words.intersection(chunk_words))
+            score += exact_overlap * 1.0
+            
+            # 3. Partial word matching (e.g., "headache" matches "headaches")
+            for qw in query_words:
+                if len(qw) > 3:  # Ignore tiny words
+                    for cw in chunk_words:
+                        if qw in cw or cw in qw:
+                            score += 0.5
+                            break  # Count each query word only once for partial match
+            
+            # 4. Direct substring match in the full text
+            if query_lower in full_text_lower:
+                score += 2.0
+            
+            if score > 0:
+                # Normalize score
+                normalized_score = min(score / 5.0, 1.0)
                 
-                # Create a clean, readable snippet for the LLM
-                snippet = f"Condition: {name}\nIntro: {intro}\nClinical Features: {features_text}\nTreatment: {treatment_text}"
+                # Create a clean snippet for the LLM
+                snippet_parts = [f"Condition: {name}"]
+                if intro: snippet_parts.append(f"Intro: {intro[:300]}")
+                if features_text: snippet_parts.append(f"Clinical Features: {features_text[:500]}")
+                if treatment_text: snippet_parts.append(f"Treatment: {treatment_text[:400]}")
+                if diff_dx: snippet_parts.append(f"Differential Diagnoses: {diff_dx[:200]}")
+                
+                snippet = "\n".join(snippet_parts)
                 
                 scored_chunks.append({
-                    "text": snippet[:1200], # Truncate to fit context limits
+                    "text": snippet[:1200],
                     "source": "NSTG 2022 (Local JSON)",
                     "score": normalized_score,
                     "file_id": f"json_chunk_{i}"
                 })
         
-        # Sort by highest keyword overlap and return top_k
+        # Sort by highest score and return top_k
         scored_chunks.sort(key=lambda x: x["score"], reverse=True)
         return scored_chunks[:top_k]
         
