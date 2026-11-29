@@ -752,7 +752,7 @@ def _prompt_echo_detected(text, prompt):
 
 
 def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
-    """CFA Sandbox asynchronous transcription with synchronous polling."""
+    """CFA Sandbox asynchronous transcription with smart format fallbacks and detailed error logging."""
     data = audio_file.read()
     if len(data) < MIN_AUDIO_BYTES:
         raise ValueError("Recording too short. Hold the button and speak clearly.")
@@ -770,25 +770,56 @@ def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
         raise ValueError("LITELLM_BASE_URL and LITELLM_API_KEY must be set for CFA transcription.")
 
     headers = {"Authorization": f"Bearer {api_key}"}
+    upload_url = f"{base_url}/v1/audio/uploads"
+    upload_id = None
 
     # Step 1: Upload audio to get an upload_id
-    upload_url = f"{base_url}/v1/audio/uploads"
     try:
-        # Note: Using multipart/form-data as it's the standard for audio uploads. 
-        # If CFA strictly requires JSON, this may need to be adjusted to send base64.
+        # Attempt 1: Standard multipart/form-data (OpenAI compatible)
         upload_resp = requests.post(
             upload_url,
             headers=headers,
             files={"file": (filename, data, mime)},
             timeout=30
         )
-        upload_resp.raise_for_status()
+        
+        # Attempt 2: If 422, the API strictly requires application/json with base64
+        if upload_resp.status_code == 422:
+            logger.warning("Multipart upload failed with 422. Trying JSON base64 fallbacks...")
+            b64_data = base64.b64encode(data).decode("utf-8")
+            
+            # Try a few common payload structures for LiteLLM/CFA JSON uploads
+            payloads_to_try = [
+                {"file": b64_data, "filename": filename},
+                {"audio": b64_data, "filename": filename},
+                {"file": f"data:{mime};base64,{b64_data}", "filename": filename},
+                {"data": b64_data, "purpose": "transcription"}
+            ]
+            
+            for payload in payloads_to_try:
+                upload_resp = requests.post(
+                    upload_url,
+                    headers={**headers, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=30
+                )
+                if upload_resp.status_code != 422:
+                    logger.info(f"Successfully uploaded using payload keys: {list(payload.keys())}")
+                    break  # Found a working format!
+                    
+        # If it's still 422 (or another error), log the EXACT response to help debug
+        if upload_resp.status_code >= 400:
+            logger.error(f"CFA audio upload failed with status {upload_resp.status_code}. Response body: {upload_resp.text}")
+            raise ValueError(f"Could not upload audio. Server responded: {upload_resp.text}")
+            
         upload_data = upload_resp.json()
         upload_id = upload_data.get("upload_id") or upload_data.get("id")
         if not upload_id:
+            logger.error(f"CFA upload response missing upload_id: {upload_data}")
             raise ValueError(f"Failed to get upload_id from CFA: {upload_data}")
+            
     except requests.exceptions.RequestException as e:
-        logger.error(f"CFA audio upload failed: {e}")
+        logger.error(f"CFA audio upload request failed: {e}")
         raise ValueError("Could not upload audio to transcription service.")
 
     # Step 2: Start the Transcription Job
@@ -820,57 +851,40 @@ def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
             result_resp = requests.get(result_url, headers=headers, timeout=10)
             
             # 202 Accepted or 404 Not Found usually means it's still processing
-          def transcribe(audio_file, language=None, prompt=STT_PROMPT_CLINIC):
-    """CFA Sandbox asynchronous transcription with synchronous polling and format fallback."""
-    data = audio_file.read()
-    if len(data) < MIN_AUDIO_BYTES:
-        raise ValueError("Recording too short. Hold the button and speak clearly.")
-    if len(data) > 10 * 1024 * 1024:
-        raise ValueError("Recording too long. Please keep it under 2 minutes.")
+            if result_resp.status_code in (202, 404):
+                continue 
+            
+            result_resp.raise_for_status()
+            result_data = result_resp.json()
+            
+            # Extract text (handles both flat 'text' responses and Whisper-like 'segments' responses)
+            text = result_data.get("text") or result_data.get("transcript") or ""
+            
+            if isinstance(result_data, dict) and "segments" in result_data:
+                kept = []
+                for s in result_data.get("segments", []):
+                    no_speech = s.get("no_speech_prob", 0.0) or 0.0
+                    logprob = s.get("avg_logprob", 0.0) or 0.0
+                    if no_speech > 0.6 and logprob < -1.0:
+                        continue
+                    kept.append((s.get("text", "") or "").strip())
+                text = " ".join(t for t in kept if t).strip()
 
-    mime = (audio_file.mimetype or "audio/webm").split(";")[0].strip().lower()
-    ext = "webm" if "webm" in mime else "ogg" if "ogg" in mime else "m4a" if "mp4" in mime or "m4a" in mime else "wav"
-    filename = f"recording.{ext}"
-
-    base_url = (os.getenv("LITELLM_BASE_URL") or "").rstrip("/")
-    api_key = os.getenv("LITELLM_API_KEY")
+            if not text.strip():
+                raise ValueError("No speech detected. Move closer, reduce background noise and try again.")
+            
+            # Ghost check (reuse your existing logic)
+            norm = re.sub(r"[^\w\s]", "", text.lower()).strip()
+            if norm in WHISPER_GHOSTS:
+                raise ValueError("No speech detected. Move closer, reduce background noise and try again.")
+            
+            return text.strip()
+            
+        except requests.exceptions.RequestException as e:
+            logger.warning(f"CFA poll attempt {attempt+1} failed: {e}")
+            continue
     
-    if not base_url or not api_key:
-        raise ValueError("LITELLM_BASE_URL and LITELLM_API_KEY must be set for CFA transcription.")
-
-    headers = {"Authorization": f"Bearer {api_key}"}
-    upload_url = f"{base_url}/v1/audio/uploads"
-    upload_id = None
-
-    # Step 1: Upload audio to get an upload_id
-    try:
-        # Attempt 1: Standard multipart/form-data (OpenAI compatible)
-        upload_resp = requests.post(
-            upload_url,
-            headers=headers,
-            files={"file": (filename, data, mime)},
-            timeout=30
-        )
-        
-        # Attempt 2: If 422, the API strictly requires application/json with base64 (as per CFA spec)
-        if upload_resp.status_code == 422:
-            b64_data = base64.b64encode(data).decode("utf-8")
-            upload_resp = requests.post(
-                upload_url,
-                headers={**headers, "Content-Type": "application/json"},
-                json={"file": b64_data, "filename": filename, "purpose": "transcription"},
-                timeout=30
-            )
-            
-        upload_resp.raise_for_status()
-        upload_data = upload_resp.json()
-        upload_id = upload_data.get("upload_id") or upload_data.get("id")
-        if not upload_id:
-            raise ValueError(f"Failed to get upload_id from CFA: {upload_data}")
-            
-    except requests.exceptions.RequestException as e:
-        logger.error(f"CFA audio upload failed: {e}")
-        raise ValueError("Could not upload audio to transcription service.")
+    raise ValueError("Transcription timed out. The service is taking too long, please try again.")
 
     # Step 2: Start the Transcription Job
     lang_code = "en-GB" if language == "en" else ("ha" if language == "ha" else "en-GB")
