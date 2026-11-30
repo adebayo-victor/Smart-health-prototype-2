@@ -2612,9 +2612,7 @@ EMERGENCY_PATTERNS = re.compile(
 
 
 # ---- Companion identity & passes: every phone number is its own private record ----
-# Whisper language for the companion. "ha" suits a mostly-Hausa user base; set COMPANION_STT_LANG=auto
-# to let Whisper detect the language instead (better when many users speak English or Pidgin).
-COMPANION_STT_LANG = (os.getenv("COMPANION_STT_LANG", "ha") or "").strip().lower()
+# The patient companion always lets Whisper auto-detect each utterance's language.
 # The GPT translator turns the patient's Hausa/Pidgin into English BEFORE the LiteLLM model answers (on by default,
 # because a dedicated translator is far better at Hausa). Set COMPANION_PRETRANSLATE=0 only to skip it for speed tests.
 COMPANION_PRETRANSLATE = os.getenv("COMPANION_PRETRANSLATE", "1") != "0"
@@ -2649,14 +2647,27 @@ def decide_route(options):
     return {"mode": mode, "translations": [o["text"] for o in ranked[:keep]], "margin": margin}
 
 
+def patient_clear_emergency_signal(text):
+    """Match an explicit danger sign, but do not count a plainly negated English statement."""
+    value = str(text or "")
+    for match in EMERGENCY_PATTERNS.finditer(value):
+        prefix = value[max(0, match.start() - 55):match.start()]
+        if re.search(
+            r"\b(?:no|not|never|without|don't|dont|do not|isn't|is not|am not|wasn't|was not)"
+            r"(?:\W+\w+){0,3}\W*$", prefix, re.I
+        ):
+            continue
+        return True
+    return False
+
+
 def emergency_reading(user_text, options):
-    """The reading to answer if anything the patient may have said matches an emergency pattern, else None.
-    Missing an emergency is worse than a false alarm, so the router never holds one back to ask a question."""
-    if EMERGENCY_PATTERNS.search(user_text or ""):
-        return options[0]["text"]
-    for o in options:
-        if EMERGENCY_PATTERNS.search(o["text"]):
-            return o["text"]
+    """Use the original utterance or a high-confidence translation to detect a reported danger sign."""
+    ranked = sorted(options or [], key=lambda item: item.get("confidence", 0), reverse=True)
+    if patient_clear_emergency_signal(user_text):
+        return ranked[0]["text"] if ranked else None
+    if ranked and ranked[0].get("confidence", 0) >= 80 and patient_clear_emergency_signal(ranked[0]["text"]):
+        return ranked[0]["text"]
     return None
 
 
@@ -2937,6 +2948,8 @@ LANGUAGE
 - Detect the language of the ORIGINAL message (Hausa, Nigerian Pidgin or English) and reply ONLY in that language. Never mix languages.
 - Use simple everyday spoken language. Hausa: natural spoken Hausa. Pidgin: natural, never exaggerated.
 - Speech recognition may mishear words. Use the whole sentence and recent conversation; never invent symptoms. If genuinely unclear, ask the person to repeat.
+- The LATEST patient message is authoritative for what they mean now. They may correct, retract or clarify something said earlier. Acknowledge corrections and do not keep treating a retracted statement as confirmed. Keep earlier context only when it has not been corrected.
+- Determine the response language independently for EVERY turn. Never inherit the language from the greeting, previous reply, stored profile, or earlier messages.
 
 CONVERSATION
 - Respond to the immediate concern first, acknowledge what they said, and explain the relevant point in everyday language.
@@ -2960,6 +2973,7 @@ STRICT PATIENT-SIDE SAFETY BOUNDARY
 
 EMERGENCIES (is_emergency = true)
 Heavy bleeding; bleeding or water breaking in pregnancy; fits or convulsions; hard or noisy breathing; not waking or not responding; chest pain; sudden severe headache with stiff neck or confusion; face drooping, one-sided weakness or slurred speech; snake bite; bad burns; poisoning or swallowing chemicals; a baby who is floppy, will not feed or is very hot; severe dehydration; thoughts of suicide. Mild or ordinary symptoms are NOT emergencies.
+- Pregnancy by itself, dizziness by itself, nausea by itself, or an unclear/misheard symptom is NOT enough to label an emergency or automatically offer an emergency pass. Ask focused questions and recommend appropriate clinical assessment when warranted. Only danger signs actually reported by the patient justify emergency classification. Do not convert uncertainty into an emergency.
 - In an emergency say plainly to go to the nearest hospital NOW. Then offer a hospital code if they do not already have one.
 - spoken_location is ONLY the place name (town, area or LGA) the person said. Otherwise null.
 
@@ -2976,9 +2990,21 @@ OUTPUT: return ONLY one valid JSON object. No markdown fences or extra text."""
 
 
 def answer_patient(user_text, translated_text, past_memories, recent_chat, pending_emergency=None, active_pass=None,
-                   alt_translation=None, patient_guidelines=None, preferred_language="en"):
+                   alt_translation=None, patient_guidelines=None, preferred_language="en", response_language=None):
     pending_active = bool(pending_emergency and pending_emergency.get("active"))
     context = []
+    language_names = {"ha": "Hausa", "pcm": "Nigerian Pidgin", "en": "English"}
+    if response_language in language_names:
+        context.append(
+            f"BINDING CURRENT-TURN RESPONSE LANGUAGE: {language_names[response_language]}. "
+            "Write answer_local entirely in this language, even if the conversation history uses another language. "
+            "Do not infer a different language from the stored profile or prior turns."
+        )
+    else:
+        context.append(
+            "CURRENT-TURN RESPONSE LANGUAGE: identify it from the ORIGINAL MESSAGE only. "
+            "Do not use the language of the previous turn, greeting, stored profile or translation as the language cue."
+        )
     if pending_active:
         context.append(
             f'ACTIVE EMERGENCY: the person already reported an emergency ("{pending_emergency.get("reason")}"). '
@@ -3034,8 +3060,8 @@ def answer_patient(user_text, translated_text, past_memories, recent_chat, pendi
         res = {
             "user_english": translated_text or user_text,
             "answer_english": "I cannot confirm a safe home-care step from the available guidance. Please speak with a health worker.",
-            "answer_local": patient_safe_refusal(preferred_language),
-            "detected_language": {"ha": "Hausa", "pcm": "Pidgin"}.get(preferred_language, "English"),
+            "answer_local": patient_safe_refusal(response_language or preferred_language or "en"),
+            "detected_language": {"ha": "Hausa", "pcm": "Pidgin"}.get(response_language or preferred_language, "English"),
             "keywords": [],
             "is_emergency": pending_active,
             "emergency_reason": pending_emergency.get("reason") if pending_active else None,
@@ -3043,12 +3069,20 @@ def answer_patient(user_text, translated_text, past_memories, recent_chat, pendi
             "referral_action": "none",
         }
 
-    # Deterministic keyword safety net
-    text_corpus = f"{user_text} {translated_text or ''} {res.get('user_english') or ''}"
-    if EMERGENCY_PATTERNS.search(text_corpus):
-        res["is_emergency"] = True
-        if not res.get("emergency_reason"):
-            res["emergency_reason"] = "Urgent clinical danger signs detected in speech."
+    # The translator's language classification belongs to this utterance only. Enforce it on the reply metadata.
+    if response_language in language_names:
+        res["detected_language"] = language_names[response_language]
+
+    # Deterministic emergency gate: pregnancy/dizziness/unclear wording alone must never become an emergency.
+    # Only a danger sign in the original transcript or a confident English translation can activate this flag.
+    emergency_confirmed = patient_clear_emergency_signal(user_text)
+    if not emergency_confirmed and translated_text and not alt_translation:
+        emergency_confirmed = patient_clear_emergency_signal(translated_text)
+    res["is_emergency"] = bool(pending_active or emergency_confirmed)
+    if emergency_confirmed and not res.get("emergency_reason"):
+        res["emergency_reason"] = "A reported danger sign needs urgent clinical assessment."
+    elif not emergency_confirmed and not pending_active:
+        res["emergency_reason"] = None
 
     # A final hard guard prevents explicit medication/dose advice from reaching the patient UI or TTS.
     if not patient_reply_is_safe(res.get("answer_local", "")) or not patient_reply_is_safe(res.get("answer_english", "")):
@@ -3091,8 +3125,7 @@ def patient_voice():
         return fail("Missing a valid phone number or audio.", 400)
 
     try:
-        user_text = transcribe(audio_file, language=COMPANION_STT_LANG if COMPANION_STT_LANG in ("en", "ha") else None,
-                               prompt=STT_PROMPT_COMPANION)
+        user_text = transcribe(audio_file, language=None, prompt=STT_PROMPT_COMPANION)
     except ValueError as e:
         return fail(str(e), 400)
     except Exception as e:
@@ -3129,28 +3162,33 @@ def patient_voice():
         mode = "confident"
         heard_lang = None
         if COMPANION_PRETRANSLATE:
-            stt_lang = COMPANION_STT_LANG if COMPANION_STT_LANG in ("en", "ha") else None
+            stt_lang = None  # auto-detect each utterance; never lock the whole chat to one language
             options = None
-            # Not while a location is awaited: a one-word town name must never be bounced as "unclear".
-            if COMPANION_META_REASONING and not pending_active:
+            if COMPANION_META_REASONING:
+                # Always detect this utterance's language, including while awaiting a location.
+                # A pending location is treated as a place-name answer, not passed through ambiguity routing.
                 options, heard_lang = translation_options(user_text, stt_lang)
             if options:
-                route = decide_route(options)
-                alarming = emergency_reading(user_text, options)
-                if alarming:
-                    translated = alarming
+                if pending_active:
+                    translated = options[0]["text"]
+                    alarming = None
                 else:
-                    mode = route["mode"]
-                    translated = route["translations"][0] if route["translations"] else options[0]["text"]
-                    if mode == "ambiguous":
-                        alt_translation = route["translations"][1]
-                logger.info("patient_voice meta: mode=%s margin=%s emergency_override=%s", route["mode"], route["margin"], bool(alarming))
+                    route = decide_route(options)
+                    alarming = emergency_reading(user_text, options)
+                    if alarming:
+                        translated = alarming
+                    else:
+                        mode = route["mode"]
+                        translated = route["translations"][0] if route["translations"] else options[0]["text"]
+                        if mode == "ambiguous":
+                            alt_translation = route["translations"][1]
+                    logger.info("patient_voice meta: mode=%s margin=%s emergency_override=%s", route["mode"], route["margin"], bool(alarming))
             else:
                 translated = translate_text(user_text, "English", stt_lang)   # translator off or no usable options
 
         # Nothing is trustworthy: ask them to repeat, with no AI call, no advice and nothing remembered.
         if mode == "unintelligible":
-            rlang = heard_lang or (patient.preferred_language if patient.preferred_language in REPEAT_MESSAGES else "ha")
+            rlang = heard_lang or "en"
             save_exchange(patient, user_text, "(unclear speech)", REPEAT_MESSAGES[rlang], REPEAT_MESSAGES["en"])
             db.session.commit()
             logger.info("patient_voice repeat-request: stt=%.1fs total=%.1fs", t1 - t0, time.time() - t0)
@@ -3186,7 +3224,8 @@ def patient_voice():
                             active_pass=pass_payload(active) if active else None,
                             alt_translation=alt_translation,
                             patient_guidelines=safe_patient_passages,
-                            preferred_language=patient.preferred_language or "ha")
+                            preferred_language="en",
+                            response_language=heard_lang)
         t3 = time.time()
         translated = str(ai.get("user_english") or translated or user_text)
         if alt_translation:   # keep the doubt on the record so the next turn knows the reading was a guess
