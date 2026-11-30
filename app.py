@@ -16,6 +16,7 @@ import hmac
 import io
 import json
 import logging
+import math
 import os
 import random
 import requests
@@ -25,7 +26,7 @@ import string
 import tempfile
 import time
 import traceback
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -495,115 +496,235 @@ def parse_kb_response(payload):
     return out
 
 
-def local_kb_fallback(query, top_k=5):
-    """Offline-first fallback: searches the local NSTG JSON file with fuzzy/partial matching."""
-    guidelines_file = "nigeria_clinical_guidelines_2022.json"
-    if not os.path.exists(guidelines_file):
+# ---- Local guideline search: BM25 over the NSTG JSON. Offline, no extra packages. The index is built once, on the
+# first search (about 0.1 s) and then kept in memory. Each condition is cut into section-sized chunks (overview,
+# clinical features, drugs, cautions ...), and every chunk starts with the condition name. ----
+_KB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nigeria_clinical_guidelines_2022.json")
+_KB_INDEX = None
+# Words with no clinical signal. build_kb_query() adds several of them to EVERY query, so they are dropped.
+_KB_QSTOP = {
+    "the", "and", "for", "with", "that", "this", "from", "have", "has", "had", "was", "were", "are", "been", "his",
+    "her", "she", "him", "they", "them", "our", "you", "your", "not", "but", "very", "also", "since", "there", "when",
+    "what", "which", "into", "than", "then", "feel", "feels", "feeling", "felt", "get", "gets", "got", "day", "days",
+    "week", "weeks", "ago", "now", "say", "says", "said", "like", "any", "all", "can", "will", "because",
+    "management", "treatment", "first", "line", "danger", "signs", "sign", "referral", "criteria", "clinical",
+    "assessment", "year", "years", "old", "vitals", "patient", "female", "male", "temp", "hr", "sys", "dia", "spo2",
+    "sys_bp", "dia_bp", "bp",
+}
+# The guidelines use British spelling.
+_KB_SPELL = {"anemia": "anaemia", "diarrhea": "diarrhoea", "edema": "oedema", "fetus": "foetus", "pediatric": "paediatric",
+             "hemorrhage": "haemorrhage", "tumor": "tumour", "tumors": "tumours", "hemoglobin": "haemoglobin"}
+# Hausa, Pidgin and everyday words -> the words the guidelines use (matched as lowercase pieces of the query).
+_KB_SYN = {
+    "fever": ["malaria"],   # same idea as the companion prompt: fever in Nigeria can be malaria
+    "ciwon kai": ["headache"], "kai na ciwo": ["headache"], "head dey pain": ["headache"], "head pain": ["headache"],
+    "zazzabi": ["fever", "malaria"], "zazzaɓi": ["fever", "malaria"], "hot body": ["fever", "malaria"],
+    "body hot": ["fever", "malaria"], "amai": ["vomiting"], "zawo": ["diarrhoea"], "stooling": ["diarrhoea"],
+    "running stomach": ["diarrhoea"], "loose stool": ["diarrhoea"], "tari": ["cough"],
+    "ciwon ciki": ["abdominal", "pain"], "belly pain": ["abdominal", "pain"], "stomach pain": ["abdominal", "pain"],
+    "ciwon kirji": ["chest", "pain"], "farfadiya": ["convulsion", "seizure", "epilepsy"], "fits": ["convulsion", "seizure"],
+    "yellow eyes": ["jaundice"], "swollen leg": ["oedema"], "swollen feet": ["oedema"],
+    "short of breath": ["breathlessness", "dyspnoea"], "difficulty breathing": ["breathlessness", "dyspnoea"],
+    "burning urine": ["urinary", "dysuria"], "high blood pressure": ["hypertension"], "raised blood pressure": ["hypertension"],
+    "stiff neck": ["neck", "stiffness", "meningitis"], "thirsty": ["polydipsia", "diabetes"],
+    "passing urine often": ["polyuria", "diabetes"], "heavy bleeding": ["haemorrhage"], "snake": ["snake", "bite"],
+}
+
+
+def _kb_stem(w):
+    """Very light stemmer: headaches -> headache, vomiting -> vomit, convulsions -> convulsion."""
+    if len(w) <= 3 or w.isdigit():
+        return w
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if w.endswith("sses"):
+        return w[:-2]
+    for suf in ("ing", "ed"):
+        if w.endswith(suf) and len(w) > len(suf) + 3:
+            return w[:-len(suf)]
+    if w.endswith("s") and not w.endswith(("ss", "us", "is")):
+        return w[:-1]
+    return w
+
+
+def _kb_tokens(text, drop=()):
+    out = []
+    for t in re.findall(r"[a-z0-9]+", str(text).lower()):
+        t = _KB_SPELL.get(t, t)
+        if t not in drop and len(t) > 1:
+            out.append(_kb_stem(t))
+    return out
+
+
+def _kb_flat(x):
+    """Flatten a string / list / dict of any depth into a list of non-empty strings."""
+    if x is None:
         return []
-    
+    if isinstance(x, str):
+        return [x.strip()] if x.strip() else []
+    if isinstance(x, dict):
+        return [s for v in x.values() for s in _kb_flat(v)]
+    if isinstance(x, (list, tuple)):
+        return [s for v in x for s in _kb_flat(v)]
+    return [str(x)]
+
+
+def _kb_pack(items, limit=950):
+    """Group items into blocks under `limit` characters without cutting an item in half (a dose stays with its drug)."""
+    pieces = []
+    for it in items:
+        while len(it) > limit:
+            cut = it.rfind(" ", 0, limit)
+            cut = cut if cut > limit // 2 else limit
+            pieces.append(it[:cut].strip())
+            it = it[cut:].strip()
+        if it:
+            pieces.append(it)
+    blocks, cur = [], ""
+    for p in pieces:
+        if cur and len(cur) + len(p) + 3 > limit:
+            blocks.append(cur)
+            cur = ""
+        cur += ("\n- " if cur else "- ") + p
+    if cur:
+        blocks.append(cur)
+    return blocks
+
+
+def _kb_build_index():
+    with open(_KB_FILE, encoding="utf-8") as f:
+        data = json.load(f)
+    chunks, seen = [], set()
+
+    def add(cond, section, body):
+        name = str(cond.get("condition_name") or "").strip()
+        if not name or not body or (name, section, body) in seen:   # the file repeats a few conditions
+            return
+        seen.add((name, section, body))
+        chunks.append({"condition": name, "section": section,
+                       "text": f"Condition: {name} | {section}\n{body}"[:1200],
+                       "index_text": f"{name} {name} {section} {body}"})   # name twice: a condition named in the query ranks first
+
+    for c in data:
+        add(c, "Overview", " ".join(_kb_flat(c.get("introduction"))))
+        for ft in c.get("clinical_features") or []:
+            if isinstance(ft, dict):
+                label = str(ft.get("type") or "Clinical features").strip()
+                for block in _kb_pack(_kb_flat(ft.get("features"))):
+                    add(c, f"Clinical features: {label}", block)
+            else:
+                add(c, "Clinical features", "- " + str(ft).strip())
+        for key, label in (("investigations", "Investigations"), ("other_investigations", "Other investigations"),
+                           ("differential_diagnoses", "Differential diagnoses"), ("complications", "Complications"),
+                           ("prevention", "Prevention"), ("definitive_treatment", "Definitive treatment"),
+                           ("prognosis", "Prognosis")):
+            for block in _kb_pack(_kb_flat(c.get(key))):
+                add(c, label, block)
+        tr = c.get("treatment") or {}
+        for key, label in (("goals", "Treatment goals"), ("non_drug", "Treatment (non-drug)"), ("drug", "Treatment (drugs)"),
+                           ("adverse_reactions_and_cautions", "Treatment cautions (adverse reactions)"),
+                           ("supportive_measures", "Supportive measures")):
+            for block in _kb_pack(_kb_flat(tr.get(key))):
+                add(c, label, block)
+
+    docs = [Counter(_kb_tokens(c["index_text"])) for c in chunks]
+    lens = [sum(d.values()) for d in docs]
+    df = Counter(t for d in docs for t in d)
+    n = len(docs)
+    post, drug_of = {}, {}
+    for i, d in enumerate(docs):
+        for t in d:
+            post.setdefault(t, []).append(i)
+        if chunks[i]["section"] == "Treatment (drugs)":
+            drug_of.setdefault(chunks[i]["condition"], i)
+    logger.info("Local guideline index ready: %d chunks", n)
+    return {"chunks": chunks, "docs": docs, "lens": lens, "avg": sum(lens) / max(n, 1), "post": post, "drug_of": drug_of,
+            "idf": {t: math.log(1 + (n - v + 0.5) / (v + 0.5)) for t, v in df.items()}}
+
+
+def local_kb_fallback(query, top_k=5):
+    """Offline-first guideline search: BM25 over section-sized chunks of the local NSTG JSON.
+
+    Returns [{"text", "source", "score", "file_id"}], the same shape as the vector-store passages.
+    Two modes, picked from the query itself (build_kb_query() writes "management of <diagnosis>" only when a diagnosis
+    is already known):
+      symptom search   (diagnosis stage)       symptom sections count fully, treatment text half. Each candidate
+                                               condition also gets its drug chunk, so every option has treatment text.
+      treatment search (treatment-plan stage)  that condition's drugs and cautions come first, then goals and non-drug care.
+    A condition that matches in several sections ranks above one short chunk that happens to hold two query words."""
+    global _KB_INDEX
     try:
-        with open(guidelines_file, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        
-        # Clean up trailing spaces in JSON keys and values
-        cleaned_data = []
-        for item in data:
-            clean_item = {}
-            for key, value in item.items():
-                clean_key = key.strip()
-                if isinstance(value, str):
-                    clean_item[clean_key] = value.strip()
-                else:
-                    clean_item[clean_key] = value
-            cleaned_data.append(clean_item)
-        
-        query_lower = query.lower().strip()
-        query_words = set(query_lower.split())
-        scored_chunks = []
-        
-        for i, condition in enumerate(cleaned_data):
-            name = condition.get("condition_name", "")
-            slug = condition.get("condition_slug", "")
-            intro = condition.get("introduction", "")
-            
-            # Flatten clinical features
-            features_list = []
-            for f in condition.get("clinical_features", []):
-                if isinstance(f, dict):
-                    features_list.extend([str(ft).strip() for ft in f.get("features", []) if ft])
-                elif isinstance(f, str):
-                    features_list.append(f.strip())
-            features_text = " ".join(features_list)
-            
-            # Flatten treatment
-            treatment = condition.get("treatment", {})
-            treatment_parts = []
-            for section in ["non_drug", "drug", "supportive_measures"]:
-                items = treatment.get(section, [])
-                if isinstance(items, list):
-                    treatment_parts.extend([str(t).strip() for t in items if t])
-                elif isinstance(items, str) and items:
-                    treatment_parts.append(items.strip())
-            treatment_text = " ".join(treatment_parts)
-            
-            # Also search differential diagnoses and complications for symptom keywords
-            diff_dx = " ".join([str(d) for d in condition.get("differential_diagnoses", []) if d])
-            complications = " ".join([str(c) for c in condition.get("complications", []) if c])
-            
-            # Combine everything for searching
-            full_text = f"{name} {slug} {intro} {features_text} {treatment_text} {diff_dx} {complications}"
-            full_text_lower = full_text.lower()
-            
-            # SCORING LOGIC:
-            score = 0.0
-            
-            # 1. Exact or partial match on condition name (HUGE boost)
-            if query_lower in name.lower() or name.lower() in query_lower:
-                score += 5.0  # Strong boost for name match
-            elif any(qw in name.lower() for qw in query_words if len(qw) > 3):
-                score += 3.0  # Partial word match in name
-            
-            # 2. Keyword overlap with partial/contains matching
-            chunk_words = set(full_text_lower.split())
-            exact_overlap = len(query_words.intersection(chunk_words))
-            score += exact_overlap * 1.0
-            
-            # 3. Partial word matching (e.g., "headache" matches "headaches")
-            for qw in query_words:
-                if len(qw) > 3:  # Ignore tiny words
-                    for cw in chunk_words:
-                        if qw in cw or cw in qw:
-                            score += 0.5
-                            break  # Count each query word only once for partial match
-            
-            # 4. Direct substring match in the full text
-            if query_lower in full_text_lower:
-                score += 2.0
-            
-            if score > 0:
-                # Normalize score
-                normalized_score = min(score / 5.0, 1.0)
-                
-                # Create a clean snippet for the LLM
-                snippet_parts = [f"Condition: {name}"]
-                if intro: snippet_parts.append(f"Intro: {intro[:300]}")
-                if features_text: snippet_parts.append(f"Clinical Features: {features_text[:500]}")
-                if treatment_text: snippet_parts.append(f"Treatment: {treatment_text[:400]}")
-                if diff_dx: snippet_parts.append(f"Differential Diagnoses: {diff_dx[:200]}")
-                
-                snippet = "\n".join(snippet_parts)
-                
-                scored_chunks.append({
-                    "text": snippet[:1200],
-                    "source": "NSTG 2022 (Local JSON)",
-                    "score": normalized_score,
-                    "file_id": f"json_chunk_{i}"
-                })
-        
-        # Sort by highest score and return top_k
-        scored_chunks.sort(key=lambda x: x["score"], reverse=True)
-        return scored_chunks[:top_k]
-        
+        if _KB_INDEX is None:
+            _KB_INDEX = _kb_build_index()
+        ix = _KB_INDEX
+        chunks = ix["chunks"]
+        ql = str(query or "").lower()
+        treat = "management of" in ql
+        extra = [w for phrase, syns in _KB_SYN.items() if phrase in ql for w in syns]
+        q = [t for t in _kb_tokens(ql, _KB_QSTOP) if not t.isdigit()] + [_kb_stem(w) for w in extra]
+        if not q:
+            return []
+
+        # BM25: rare words count more, repeats help with diminishing returns, long chunks are not over-penalised
+        k1, b = 1.4, 0.5
+        raw = {}
+        for t in set(q):
+            idf = ix["idf"].get(t)
+            if not idf:
+                continue
+            for i in ix["post"][t]:
+                f = ix["docs"][i][t]
+                raw[i] = raw.get(i, 0.0) + idf * f * (k1 + 1) / (f + k1 * (1 - b + b * ix["lens"][i] / ix["avg"]))
+        if not raw:
+            return []
+
+        preferred = set()
+        for i in raw:
+            sec = chunks[i]["section"]
+            if treat:
+                if sec.startswith(("Treatment", "Definitive")):
+                    preferred.add(i)
+            elif not sec.startswith(("Overview", "Clinical features", "Complications")):
+                raw[i] *= 0.5
+
+        by_cond = {}
+        for i, s in raw.items():
+            by_cond.setdefault(chunks[i]["condition"], []).append(s)
+        cond_sum = {c: sum(sorted(v, reverse=True)[:3]) for c, v in by_cond.items()}
+        top_chunk, top_cond = max(raw.values()), max(cond_sum.values())
+        blended = {i: 0.6 * s / top_chunk + 0.4 * cond_sum[chunks[i]["condition"]] / top_cond for i, s in raw.items()}
+        prio = {"Treatment (drugs)": 3, "Treatment cautions (adverse reactions)": 2}
+        order = sorted(blended, key=lambda i: (i in preferred,
+                                               cond_sum[chunks[i]["condition"]] if i in preferred else 0,
+                                               prio.get(chunks[i]["section"], 1) if i in preferred else 0,
+                                               blended[i]), reverse=True)
+        best = max(blended.values())
+        n_main = top_k if treat else max(1, top_k // 2)     # symptom search keeps half the slots for drug chunks
+        picked, per_cond = [], Counter()
+        for i in order:
+            if len(picked) >= n_main:
+                break
+            if blended[i] < best * (0.15 if i in preferred else 0.35):   # drop clearly weaker matches
+                continue
+            cond = chunks[i]["condition"]
+            if per_cond[cond] >= (4 if treat else 1):                    # spread results across conditions
+                continue
+            per_cond[cond] += 1
+            picked.append(i)
+
+        if not treat:   # symptom search: put each candidate's first drug chunk right after its symptom chunk
+            final = []
+            for i in picked:
+                final.append(i)
+                j = ix["drug_of"].get(chunks[i]["condition"])
+                if j is not None and j not in picked and j not in final and len(final) < top_k:
+                    final.append(j)
+            picked = final[:top_k]
+
+        return [{"text": chunks[i]["text"],
+                 "source": f"NSTG 2022: {chunks[i]['condition']} ({chunks[i]['section']})",
+                 "score": round(blended.get(i, 0.0) / best, 3), "file_id": f"nstg_chunk_{i}"} for i in picked]
+
     except Exception as e:
         logger.error(f"Local JSON KB fallback failed: {e}")
         return []
@@ -2150,7 +2271,8 @@ def api_diagnosis():
         if patient.is_pregnant: extra.append("pregnant")
         if patient.allergies: extra.append(f"allergies: {patient.allergies}")
     context = ("Patient: " + ", ".join(extra)) if extra else "Patient details: not recorded"
-    passages = kb_search(build_kb_query(symptoms, vitals, patient), 5)
+    # 8 passages (not 5): about 4 candidate conditions, each with its symptom text and its drug text
+    passages = kb_search(build_kb_query(symptoms, vitals, patient), 8)
     grounded = bool(passages)
     excerpt_block = _kb_prompt_block(passages) if grounded else "No guideline excerpts were retrieved. Do not claim guideline support."
     if grounded:
