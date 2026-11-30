@@ -2807,15 +2807,100 @@ PATIENT_MEDICATION_TERMS = re.compile(
 
 
 def patient_safe_guideline_passages(passages):
-    """Only pass whole excerpts that are clearly free of medication/treatment content to the patient LLM."""
+    """Keep supported non-drug sentences while excluding medication-bearing sentences."""
     safe = []
-    unsafe_section = re.compile(r"\b(drug|medicine|medication|dosage|dose|pharmacolog|treatment regimen|prescri)\b", re.I)
+    unsafe_section = re.compile(
+        r"\b(drug|medicine|medication|dosage|dose|pharmacolog|treatment regimen|prescri)\b", re.I
+    )
     for item in passages or []:
-        text = str(item.get("text") or "")
-        if unsafe_section.search(text) or PATIENT_MEDICATION_TERMS.search(text):
-            continue
-        safe.append({"text": text[:900], "source": str(item.get("source") or "Guideline")[:200]})
-    return safe[:4]
+        raw_text = str(item.get("text") or "")
+        source = str(item.get("source") or "Guideline")[:200]
+
+        # KB chunks often combine self-care guidance and medication paragraphs. Filter at sentence/line
+        # level so one medication reference does not erase every safe instruction in the same chunk.
+        fragments = re.split(r"(?<=[.!?])\s+|\r?\n+", raw_text)
+        kept = []
+        for fragment in fragments:
+            fragment = re.sub(r"^\s*(?:[-*•]+|\d+[.)])\s*", "", fragment).strip()
+            if len(fragment) < 12:
+                continue
+            if unsafe_section.search(fragment) or PATIENT_MEDICATION_TERMS.search(fragment):
+                continue
+            kept.append(fragment)
+
+        if kept:
+            safe.append({"text": " ".join(kept)[:900], "source": source})
+        if len(safe) >= 4:
+            break
+    return safe
+
+
+def patient_referral_intent(user_text, translated_text=None, recent_chat="", pending_emergency=None):
+    """Require clear referral intent; a mixed request for symptom relief must be clarified first."""
+    raw = str(translated_text or user_text or "").lower()
+    text = re.sub(r"[^a-z0-9\s]", " ", raw)
+    text = re.sub(r"\s+", " ", text).strip()
+
+    referral_terms = r"(?:hospital code|referral code|referral|hospital pass|hospital)"
+    asking_if_needed = bool(re.search(
+        r"\b(?:do i need|should i get|would i need|do i have to get|is .{0,25} necessary)\b"
+        r".{0,45}\b(?:hospital code|referral code|referral|hospital pass)\b", text
+    ))
+    explicit_request = bool(re.search(
+        rf"\b(?:i need|i want|i would like|can i get|can i have|can you get|please get|give me|make me|generate)\b"
+        rf".{{0,45}}\b{referral_terms}\b|\b(?:get|give|generate|create)\s+(?:me\s+)?(?:a\s+)?{referral_terms}\b",
+        text,
+    ))
+    refusal = bool(re.search(
+        r"\b(?:i do not want|i don t want|i dont want|i do not need|i don t need|i dont need)\b"
+        r".{0,45}\b(?:hospital code|referral code|referral|hospital pass)\b", text
+    ))
+    self_care_request = bool(re.search(
+        r"\b(?:what can i do|what should i do|anything i can do|something i can do|"
+        r"make me feel|make it feel|make this feel|feel less|subside|relieve|relief|ease|"
+        r"stop feeling|less nauseous|symptom relief)\b", text
+    ))
+
+    # If the person combines a code phrase with a request for symptom relief, the meaning is not settled.
+    # Do not let a language model turn that mixed statement into a real referral.
+    if asking_if_needed or refusal or (explicit_request and self_care_request):
+        return False
+    if explicit_request:
+        return True
+
+    # Emergency code creation after an offer requires a clear affirmative response to the latest assistant offer.
+    pending_active = bool(pending_emergency and pending_emergency.get("active"))
+    if pending_active:
+        lines = [line.strip() for line in str(recent_chat or "").splitlines() if line.strip()]
+        last_ai = next((line.split(":", 1)[1].strip().lower() for line in reversed(lines)
+                       if line.lower().startswith(("ai:", "assistant:"))), "")
+        offered = bool(re.search(r"\b(?:would you like|do you want|shall i|can i offer|offer you)\b"
+                                 r".{0,80}\b(?:code|referral|hospital)\b", last_ai))
+        affirmative = bool(re.fullmatch(
+            r"(?:yes|yeah|yep|okay|ok|please|sure|i do|that would help|ina so|eh|toh|ehn)", text
+        ))
+        return offered and affirmative
+    return False
+
+
+def patient_referral_conflicts_with_self_care(user_text, translated_text=None):
+    """True when a message mentions requesting a code but also asks for symptom relief."""
+    text = re.sub(r"[^a-z0-9\s]", " ", str(translated_text or user_text or "").lower())
+    text = re.sub(r"\s+", " ", text).strip()
+    referral_request = bool(re.search(
+        r"\b(?:i need|i want|i would like|can i get|can you get|please get|give me|make me|generate)\b"
+        r".{0,45}\b(?:hospital code|referral code|referral|hospital pass)\b", text
+    ))
+    self_care_request = bool(re.search(
+        r"\b(?:what can i do|what should i do|anything i can do|something i can do|"
+        r"make me feel|make it feel|make this feel|feel less|subside|relieve|relief|ease|"
+        r"stop feeling|less nauseous|symptom relief)\b", text
+    ))
+    refusal = bool(re.search(
+        r"\b(?:i do not want|i don t want|i dont want|i do not need|i don t need|i dont need)\b"
+        r".{0,45}\b(?:hospital code|referral code|referral|hospital pass)\b", text
+    ))
+    return refusal or (referral_request and self_care_request)
 
 
 def patient_reply_is_safe(text):
@@ -2879,8 +2964,11 @@ Heavy bleeding; bleeding or water breaking in pregnancy; fits or convulsions; ha
 - spoken_location is ONLY the place name (town, area or LGA) the person said. Otherwise null.
 
 REFERRAL CODE
-- CREATE RIGHT AWAY when the person asks for a hospital, referral or code and has no code. Do not ask for a town just to make the code. If they named a place in this or earlier conversation, put it in spoken_location; otherwise null.
-- If you advise a hospital because it is serious but they did not ask, offer a code and wait for yes before creating it.
+- Mentioning a hospital, code or referral is NOT by itself a request to create one.
+- CREATE only when the person clearly and directly asks for a hospital/referral code, or clearly says yes to your most recent explicit offer of one during an active emergency.
+- If the person both mentions a code and asks what they can do to relieve symptoms, clarify which help they want. Do NOT create a code while intent is mixed or uncertain.
+- A place name is never consent. Do not create a code merely because the person names a town or hospital.
+- If you advise a hospital because it is serious but they did not ask, offer a code and wait for a clear yes before creating it.
 - When creating, say the code is on their screen. Never invent or speak the code itself.
 - If they already have a code, never create another. CANCEL only when they clearly ask to cancel; otherwise ask if uncertain.
 
@@ -2894,9 +2982,9 @@ def answer_patient(user_text, translated_text, past_memories, recent_chat, pendi
     if pending_active:
         context.append(
             f'ACTIVE EMERGENCY: the person already reported an emergency ("{pending_emergency.get("reason")}"). '
-            'Check RECENT CONVERSATION. If you already offered a hospital code and they say yes or name a place, set '
-            '"referral_action" to "create" (put the place in "spoken_location" if they named one; a place is not required). '
-            'If you have not offered yet, offer it. If they refuse a code, accept kindly and tell them again to go to the nearest hospital.')
+            'Check RECENT CONVERSATION. If you already offered a hospital code, create one only after a clear yes. '
+            'Naming a place is NOT consent. If you have not offered yet, offer it. If they refuse a code, accept kindly '
+            'but continue to advise urgent hospital care because the emergency remains active.')
     if active_pass:
         context.append(f'ACTIVE REFERRAL CODE: the person already has an unclaimed code, shown on their screen, valid at: '
                        f'{active_pass.get("hospitals") or "nearby hospitals"}. Do not create another. Do not say the code aloud.')
@@ -3092,6 +3180,7 @@ def patient_voice():
         patient_query = (translated or user_text)[:500]
         raw_patient_passages = kb_search("patient education and warning signs: " + patient_query, 8)
         safe_patient_passages = patient_safe_guideline_passages(raw_patient_passages)
+        referral_intent_translation = translated
         ai = answer_patient(user_text, translated, long_term, recent_text,
                             pending_emergency=pending_emergency,
                             active_pass=pass_payload(active) if active else None,
@@ -3105,6 +3194,25 @@ def patient_voice():
         detected = str(ai.get("detected_language", "English"))
         lang = reply_lang_code(detected)
         action = str(ai.get("referral_action") or "none").strip().lower()
+
+        # The model may interpret language, but only a deterministic intent check can authorize a real pass.
+        # Mixed code + symptom-relief requests are treated as clarification, never consent.
+        referral_authorized = patient_referral_intent(
+            user_text, referral_intent_translation, recent_text, pending_emergency=pending_emergency
+        ) and not alt_translation
+        if action == "create" and not referral_authorized:
+            action = "none"
+            ai["referral_action"] = "none"
+            if patient_referral_conflicts_with_self_care(user_text, referral_intent_translation):
+                # Do not let a blocked referral response falsely tell the person a code was created.
+                if lang == "ha":
+                    ai["answer_local"] = "Ina so in tabbatar na fahimce ka da kyau. Kana neman lambar zuwa asibiti ne, ko kana son sanin abin da za ka iya yi don rage alamun da kake ji?"
+                elif lang == "pcm":
+                    ai["answer_local"] = "Make I understand you well. You want hospital referral code, or you want know wetin you fit do to make the way you dey feel reduce?"
+                else:
+                    ai["answer_local"] = "I want to make sure I understand you correctly. Are you asking for a hospital referral code, or are you asking what you can do to ease the symptoms you're feeling?"
+                ai["answer_english"] = "Clarify whether the person wants a hospital referral code or symptom-relief guidance before taking either action."
+            logger.info("patient_voice blocked referral creation: no clear patient consent")
 
         # The AI decided the person wants to cancel (a phrasing the word rules did not catch).
         if action == "cancel" and not alt_translation and (has_pass or pending_active):
