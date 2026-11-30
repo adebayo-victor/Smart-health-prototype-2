@@ -4,12 +4,15 @@ Flow of a patient encounter:
     translation -> triage -> diagnosis -> referral
 
 Pipeline for intake:
-    Whisper (Groq) transcribes  ->  Gemini translates  ->  LiteLLM analyzes (TC / vitals / dialect)
+    Whisper (Groq) transcribes  ->  GPT translates (TRANSLATION_MODEL)  ->  LiteLLM analyzes (TC / vitals / dialect)
 
 v5 CHW single-page app (templates/chw_app.html, served at /chw-app) talks to these routes. Every stage can run on
 its own: triage and diagnosis work without a patient (nothing is stored), and /api/save_encounter writes any
 stage, or the whole visit, to a patient's record when the worker is done. /api/referral now accepts the same
 clinical fields, so a referral always carries the visit's translation, vitals, triage and diagnosis with it.
+
+Treatment is a separate step: /api/diagnosis only suggests possible causes. Medicines, advice and danger signs come
+from /api/treatment_plan, which the app calls after the worker taps "Treat Here".
 """
 import base64
 import hmac
@@ -43,13 +46,6 @@ from sqlalchemy.exc import IntegrityError
 from flask.sessions import SecureCookieSessionInterface
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
-
-# Gemini SDK (translation only). Optional import: if the package is missing the app still boots
-# and translation falls back to the LiteLLM model instead of crashing every page.
-try:
-    import google.generativeai as genai
-except ImportError:  # pragma: no cover
-    genai = None
 
 # ==========================================
 # 1. APP CONFIGURATION
@@ -120,10 +116,11 @@ class AutoSecureSession(SecureCookieSessionInterface):
 
 app.session_interface = AutoSecureSession()
 
-# gemini-1.5-flash and gemini-2.0-flash have been retired by Google, so these defaults point at a
-# current model. Check https://ai.google.dev/gemini-api/docs/models and override with env vars if needed.
+# Reasoning (analysis, diagnosis, treatment plan, companion answers) and translation use DIFFERENT models, but both go
+# through the same LiteLLM proxy (LITELLM_API_KEY / LITELLM_BASE_URL). Override either with env vars. If your proxy
+# names the OpenAI model differently (for example "openai/gpt-4o"), set TRANSLATION_MODEL to that name.
 LLM_MODEL = os.getenv("LLM_MODEL", "gemini/gemini-3.6-flash")   # LiteLLM analysis (stage 3)
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")    # direct Gemini SDK translation (stage 2)
+TRANSLATION_MODEL = os.getenv("TRANSLATION_MODEL", "gpt-4o")    # translation ONLY (stage 2)
 STAGES = ["translation", "triage", "diagnosis", "referral"]
 
 
@@ -368,29 +365,14 @@ with app.app_context():
 _groq = None
 _llm = None
 
-# ---- Gemini (direct SDK): the translator ----
-_GEMINI_KEY = os.getenv("GEMINI_API_KEY")
-# None means "Gemini unavailable" exactly as the callers expect.
-gemini_model = None
-_GEMINI_SAFETY = None
-if not _GEMINI_KEY:
-    logger.warning("GEMINI_API_KEY is NOT set. Translation will fall back to the LiteLLM model.")
-elif genai is None:
-    logger.warning("google-generativeai is not installed. Translation will fall back to the LiteLLM model.")
-else:
-    try:
-        genai.configure(api_key=_GEMINI_KEY)
-        gemini_model = genai.GenerativeModel(GEMINI_MODEL)
-        # Health talk (pregnancy, bleeding, injuries) can trip default filters and return nothing.
-        _GEMINI_SAFETY = {
-            genai.types.HarmCategory.HARM_CATEGORY_HARASSMENT: genai.types.HarmBlockThreshold.BLOCK_ONLY_HIGH,
-            genai.types.HarmCategory.HARM_CATEGORY_HATE_SPEECH: genai.types.HarmBlockThreshold.BLOCK_ONLY_HIGH,
-            genai.types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: genai.types.HarmBlockThreshold.BLOCK_ONLY_HIGH,
-            genai.types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: genai.types.HarmBlockThreshold.BLOCK_ONLY_HIGH,
-        }
-    except Exception:
-        logger.exception("Could not initialise Gemini model %s. Translation will use the LiteLLM model.", GEMINI_MODEL)
-        gemini_model = None
+# ---- Translation (stage 2): an OpenAI GPT model reached through the same LiteLLM proxy as the reasoning model.
+# It is used for translation ONLY. If it is switched off or fails, translate_text() returns None and each caller
+# falls back to the reasoning model (LLM_MODEL), so a translation outage never breaks the intake flow. ----
+TRANSLATION_TIMEOUT = float(os.getenv("TRANSLATION_TIMEOUT", "20"))
+TRANSLATION_ENABLED = bool(os.getenv("LITELLM_API_KEY")) and os.getenv("TRANSLATION_ENABLED", "1") != "0"
+if not TRANSLATION_ENABLED:
+    logger.warning("Translation model is OFF (LITELLM_API_KEY missing or TRANSLATION_ENABLED=0). "
+                   "Translation will fall back to the reasoning model.")
 
 # ---- Speech-to-text settings ----
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "whisper-large-v3")
@@ -406,7 +388,7 @@ WHISPER_GHOSTS = {
 STT_LANGS = {"en": "en", "pcm": "en", "ha": "ha"}
 
 # ---- Small in-memory caches. The same instructions are played to patients over and over, so a repeat tap
-# should be instant and should not cost another Gemini + gTTS round trip. Only successes are cached. ----
+# should be instant and should not cost another translation + gTTS round trip. Only successes are cached. ----
 _CACHE_MAX = 80
 _tts_cache = OrderedDict()
 _tr_cache = OrderedDict()
@@ -790,7 +772,7 @@ def kb_search(query, top_k=5):
         # ==========================================
         # 3. Sort Combined Results by Score (Descending)
         # ==========================================
-        all_passages.sort(key=lambda x: float(x.get("score", 0)), reverse=True)
+        all_passages.sort(key=lambda x: float(x.get("score") or 0), reverse=True)
         
         # ==========================================
         # 4. Apply Context Length Limits and Cache
@@ -884,13 +866,22 @@ def _seg(seg, key, default=None):
     return seg.get(key, default) if isinstance(seg, dict) else getattr(seg, key, default)
 
 
-def gemini_translate(text, target="English", lang_hint=None):
-    """Translate with Gemini. Returns the translation, or None if Gemini is unavailable or failed.
+def _translator_chat(prompt, json_mode=False):
+    """One call to the translation model (TRANSLATION_MODEL) through the LiteLLM proxy. Raises on failure."""
+    kwargs = {"response_format": {"type": "json_object"}} if json_mode else {}
+    resp = get_llm().chat.completions.create(
+        model=TRANSLATION_MODEL, messages=[{"role": "user", "content": prompt}],
+        temperature=0.1, max_tokens=1200, timeout=TRANSLATION_TIMEOUT, **kwargs)
+    return (resp.choices[0].message.content or "").strip()
 
-    Callers decide what to do on None (the LiteLLM model is the fallback), so a Gemini outage
+
+def translate_text(text, target="English", lang_hint=None):
+    """Translate with the GPT translation model. Returns the translation, or None if it is off or failed.
+
+    Callers decide what to do on None (the LiteLLM reasoning model is the fallback), so a translation outage
     never breaks the intake flow.
     """
-    if not text or not text.strip() or gemini_model is None:
+    if not text or not text.strip() or not TRANSLATION_ENABLED:
         return None
 
     if target == "English":
@@ -926,33 +917,25 @@ def gemini_translate(text, target="English", lang_hint=None):
         )
 
     try:
-        response = gemini_model.generate_content(
-            prompt,
-            # Newer Gemini models "think" before answering and thinking tokens count against this limit,
-            # so keep it generous or the visible answer can come back empty.
-            generation_config=genai.types.GenerationConfig(temperature=0.1, max_output_tokens=2048),
-            safety_settings=_GEMINI_SAFETY,
-            request_options={"timeout": int(os.getenv("GEMINI_TIMEOUT", "15"))},
-        )
-        out = (response.text or "").strip().strip('"\'')
+        out = _translator_chat(prompt).strip('"\'')
         if not out:
-            logger.warning("Gemini returned an empty translation.")
+            logger.warning("Translation model returned an empty translation.")
             return None
-        logger.info(f"Gemini {target}: '{text[:60]}' -> '{out[:60]}'")
+        logger.info(f"GPT {target}: '{text[:60]}' -> '{out[:60]}'")
         return out
     except Exception as e:
-        logger.error(f"Gemini translation failed ({e}).")
+        logger.error(f"GPT translation failed ({e}).")
         return None
 
 
-def gemini_translation_options(text, lang_hint=None):
-    """Three ranked English readings of a noisy transcript, for the companion's meta-reasoning.
+def translation_options(text, lang_hint=None):
+    """Three ranked English readings of a noisy transcript, for the meta-reasoning router.
 
     Returns ([{"text", "confidence"}, ...] best first, spoken language "ha"/"pcm"/"en"/None), or (None, None)
-    if Gemini is unavailable or its reply is unusable. The caller then carries on exactly as before with
-    gemini_translate(), so this can never break the companion. gemini_translate() itself is untouched.
+    if the translation model is off or its reply is unusable. The caller then carries on exactly as before with
+    translate_text(), so this can never break the intake or the companion. translate_text() itself is untouched.
     """
-    if not text or not text.strip() or gemini_model is None:
+    if not text or not text.strip() or not TRANSLATION_ENABLED:
         return None, None
 
     lang_line = ""
@@ -979,28 +962,20 @@ def gemini_translation_options(text, lang_hint=None):
     )
 
     try:
-        response = gemini_model.generate_content(
-            prompt,
-            # Same generous limit as gemini_translate(): thinking tokens count against it.
-            generation_config=genai.types.GenerationConfig(temperature=0.1, max_output_tokens=2048,
-                                                           response_mime_type="application/json"),
-            safety_settings=_GEMINI_SAFETY,
-            request_options={"timeout": int(os.getenv("GEMINI_TIMEOUT", "15"))},
-        )
-        data = parse_json_reply(response.text or "")
+        data = parse_json_reply(_translator_chat(prompt, json_mode=True))
         rows = [(str(r["text"]).strip().strip('"\''), float(r["confidence"])) for r in data["options"]]
     except Exception as e:
-        logger.error(f"Gemini translation options failed ({e}).")
+        logger.error(f"GPT translation options failed ({e}).")
         return None, None
 
     rows = sorted((r for r in rows if r[0] and r[1] >= 0), key=lambda r: r[1], reverse=True)[:3]
     total = sum(c for _, c in rows)
     if not rows or total <= 0:
-        logger.warning("Gemini returned no usable translation options.")
+        logger.warning("Translation model returned no usable translation options.")
         return None, None
     options = [{"text": t, "confidence": round(c * 100 / total)} for t, c in rows]
     lang = str(data.get("language") or "").strip().lower()
-    logger.info("Gemini options (confidence): %s", [o["confidence"] for o in options])
+    logger.info("GPT options (confidence): %s", [o["confidence"] for o in options])
     return options, (lang if lang in ("ha", "pcm", "en") else None)
 
 
@@ -1935,14 +1910,14 @@ def translate_audio():
             return fail("The speech service is busy. Wait a moment and try again.", 429, e)
         return fail("Could not transcribe the audio. Check connection and try again.", 502, e)
 
-    # STAGE 2: Gemini translates. None means Gemini is unavailable, and LiteLLM translates in stage 3.
-    # With meta-reasoning on, Gemini offers 3 ranked readings and decide_route() picks what to do with them:
+    # STAGE 2: GPT translates. None means the translation model is unavailable, and LiteLLM translates in stage 3.
+    # With meta-reasoning on, GPT offers 3 ranked readings and decide_route() picks what to do with them:
     # confident -> the top reading, exactly as before; ambiguous -> two readings, each with its own TC checks;
     # unintelligible -> ask for a new recording. No usable options -> the original single translation.
     t1 = time.time()
     route = None
     if INTAKE_META_REASONING:
-        options, _ = gemini_translation_options(raw_text, lang)
+        options, _ = translation_options(raw_text, lang)
         route = decide_route(options) if options else None
     if route:
         logger.info("translate meta: mode=%s margin=%s", route["mode"], route["margin"])
@@ -1950,7 +1925,7 @@ def translate_audio():
             return fail("I could not understand that recording. Ask the patient to repeat slowly and clearly, then record again.", 422)
     translation = None
     if route is None:
-        translation = gemini_translate(raw_text, "English", lang)
+        translation = translate_text(raw_text, "English", lang)
     elif route["mode"] == "confident":
         translation = route["translations"][0]
     t2 = time.time()
@@ -1960,7 +1935,7 @@ def translate_audio():
             data = ambiguous_intake(raw_text, route["translations"])
         except Exception as e:
             return fail("The AI returned unreadable data. Please try again.", 502, e)
-        logger.info("translate timing (ambiguous): whisper=%.1fs gemini=%.1fs analysis=%.1fs total=%.1fs",
+        logger.info("translate timing (ambiguous): whisper=%.1fs translate=%.1fs analysis=%.1fs total=%.1fs",
                     t1 - t0, t2 - t1, time.time() - t2, time.time() - t0)
         data["statement"] = raw_text   # the record must hold exactly what was heard
         return jsonify(data)
@@ -2010,12 +1985,12 @@ def translate_audio():
     except Exception as e:
         return fail("The AI returned unreadable data. Please try again.", 502, e)
 
-    logger.info("translate timing: whisper=%.1fs gemini=%.1fs analysis=%.1fs total=%.1fs",
+    logger.info("translate timing: whisper=%.1fs translate=%.1fs analysis=%.1fs total=%.1fs",
                 t1 - t0, t2 - t1, time.time() - t2, time.time() - t0)
 
     # Never let the model rewrite the transcript: the record must hold exactly what was heard.
     data["statement"] = raw_text
-    # Gemini's translation wins; the LiteLLM translation is only used when Gemini was unavailable.
+    # The GPT translation wins; the LiteLLM translation is only used when the translation model was unavailable.
     data["translation"] = translation or data.get("translation") or raw_text
 
     if not data.get("tc_actions"):
@@ -2130,7 +2105,7 @@ def api_followup_answer():
             return fail("The speech service is busy. Wait a moment and try again.", 429, e)
         return fail("Could not transcribe the audio. Check connection and try again.", 502, e)
 
-    translation = gemini_translate(raw_text, "English", lang)
+    translation = translate_text(raw_text, "English", lang)
     if not translation:
         try:
             translation = llm_text([
@@ -2178,11 +2153,11 @@ def tts_instruction():
     target_text = text
     if language != "en":
         lang_name = {"ha": "Hausa", "pcm": "Nigerian Pidgin"}.get(language, "Hausa")
-        # A stored, checked translation beats a live one; Gemini next; the LiteLLM model is the fallback.
+        # A stored, checked translation beats a live one; the GPT translator next; the LiteLLM reasoning model is the fallback.
         row = Phrase.query.filter_by(text_en=text).first()
         stored = (row.text_ha if language == "ha" else row.text_pcm) if row else None
         supplied = str(data.get("translated_text") or "").strip()[:500]
-        translated = stored or supplied or _cache_get(_tr_cache, (lang_name, text)) or gemini_translate(text, lang_name)
+        translated = stored or supplied or _cache_get(_tr_cache, (lang_name, text)) or translate_text(text, lang_name)
         if translated:
             target_text = translated
         else:
@@ -2246,6 +2221,8 @@ def api_triage():
 @app.route("/api/diagnosis", methods=["POST"])
 @login_required
 def api_diagnosis():
+    """Possible causes only. Medicines, advice and danger signs are NOT given here: the app asks
+    /api/treatment_plan for them after the worker taps "Treat Here"."""
     data = request.get_json(silent=True) or {}
     if "selected_diagnosis" in data:
         enc = get_facility_encounter(data.get("encounter_id"))
@@ -2276,11 +2253,12 @@ def api_diagnosis():
     grounded = bool(passages)
     excerpt_block = _kb_prompt_block(passages) if grounded else "No guideline excerpts were retrieved. Do not claim guideline support."
     if grounded:
-        instructions = ("Base meds and adm ONLY on the guideline excerpts. If a point is not covered, write exactly "
-                       "'not covered in the guidelines' rather than guessing. Each option must include a sources "
-                       "array containing only excerpt numbers actually used.")
+        instructions = ("Base the possible diagnoses and the reasons ONLY on the guideline excerpts and the patient information. "
+                       "Do NOT give medicines, doses or treatment here: treatment is given in a separate step. "
+                       "Each option must include a sources array containing only excerpt numbers actually used.")
     else:
-        instructions = "No guideline excerpts are available; use the usual cautious clinical-support behaviour, do not invent citations."
+        instructions = ("No guideline excerpts are available; use the usual cautious clinical-support behaviour, do not invent citations. "
+                        "Do NOT give medicines, doses or treatment here: treatment is given in a separate step.")
     prompt = f"""You are a clinical decision-support assistant for a community health worker in Nigeria.
 {context}
 Patient symptoms: {symptoms!r}
@@ -2288,7 +2266,7 @@ Vitals: {vitals_text}
 {excerpt_block}
 {instructions}
 Suggest 3 to 5 possible diagnoses, most likely first. Return JSON only:
-{{"reasoning":"2 to 4 plain sentences","options":[{{"name":"Diagnosis","why":"Brief reason","meds":"...","adm":"...","sources":[1]}}]}}
+{{"reasoning":"2 to 4 plain sentences","options":[{{"name":"Diagnosis","why":"Brief reason","sources":[1]}}]}}
 Do not return source_reference or any invented source names."""
     try:
         result = llm_json(prompt, 0.2)
@@ -2297,12 +2275,9 @@ Do not return source_reference or any invented source names."""
             if isinstance(o, dict):
                 name = str(o.get("name") or "").strip()[:120]
                 refs = _kb_sources(o.get("sources", []), passages) if grounded else []
+                # meds / adm stay in the payload (empty) so older pages keep working; the plan comes from /api/treatment_plan
                 entry = {"name": name, "why": str(o.get("why") or "").strip()[:300],
-                         "meds": str(o.get("meds") or "").strip()[:300], "adm": str(o.get("adm") or "").strip()[:300],
-                         "sources": refs}
-                if grounded and not refs:
-                    entry["meds"] = "Not covered in the guidelines. Check the clinic protocol."
-                    entry["adm"] = "Not covered in the guidelines. Confirm with a clinician."
+                         "meds": "", "adm": "", "sources": refs}
             else:
                 name = str(o).strip()[:120]; entry = {"name": name, "why": "", "meds": "", "adm": "", "sources": []}
             if name: details.append(entry)
@@ -2340,6 +2315,8 @@ def kb_status():
 @app.route("/api/treatment_plan", methods=["POST"])
 @login_required
 def api_treatment_plan():
+    """The treatment step. Called when the worker taps "Treat Here": medicines, what to tell the patient (English, Hausa
+    and Pidgin), referral advice, danger signs, and the guideline excerpts that back them (shown as proof)."""
     data = request.get_json(silent=True) or {}
     diagnosis = str(data.get("diagnosis") or "").strip()[:300]
     if not diagnosis: return fail("Diagnosis is required.", 400)
@@ -2621,10 +2598,10 @@ EMERGENCY_PATTERNS = re.compile(
 # Whisper language for the companion. "ha" suits a mostly-Hausa user base; set COMPANION_STT_LANG=auto
 # to let Whisper detect the language instead (better when many users speak English or Pidgin).
 COMPANION_STT_LANG = (os.getenv("COMPANION_STT_LANG", "ha") or "").strip().lower()
-# Gemini translates the patient's Hausa/Pidgin to English BEFORE the LiteLLM model answers (on by default,
-# because Gemini is far better at Hausa). Set COMPANION_PRETRANSLATE=0 only to skip it for speed tests.
+# The GPT translator turns the patient's Hausa/Pidgin into English BEFORE the LiteLLM model answers (on by default,
+# because a dedicated translator is far better at Hausa). Set COMPANION_PRETRANSLATE=0 only to skip it for speed tests.
 COMPANION_PRETRANSLATE = os.getenv("COMPANION_PRETRANSLATE", "1") != "0"
-# Meta-reasoning: Gemini offers 3 ranked readings of what the patient said and plain Python (decide_route)
+# Meta-reasoning: the translator offers 3 ranked readings of what the patient said and plain Python (decide_route)
 # decides whether to answer, ask "did you mean X or Y?", or ask them to repeat. Margin = top confidence minus
 # second confidence, in points out of 100. Set COMPANION_META_REASONING=0 to switch it off.
 COMPANION_META_REASONING = os.getenv("COMPANION_META_REASONING", "1") != "0"
@@ -2974,8 +2951,8 @@ def patient_voice():
             logger.info("patient_voice revoke (%s): stt=%.1fs total=%.1fs", outcome, t1 - t0, time.time() - t0)
             return revoke_response(user_text, REVOKE_MESSAGES[rlang][outcome], rlang, outcome)
 
-        # Gemini translates first (it is the one that handles Hausa well). Passing the language hint
-        # helps it; on failure it returns None and the LiteLLM model translates inside its own answer.
+        # The GPT translator goes first (it handles Hausa well). Passing the language hint helps it; on failure it
+        # returns None and the LiteLLM model translates inside its own answer.
         translated = alt_translation = None
         mode = "confident"
         heard_lang = None
@@ -2984,7 +2961,7 @@ def patient_voice():
             options = None
             # Not while a location is awaited: a one-word town name must never be bounced as "unclear".
             if COMPANION_META_REASONING and not pending_active:
-                options, heard_lang = gemini_translation_options(user_text, stt_lang)
+                options, heard_lang = translation_options(user_text, stt_lang)
             if options:
                 route = decide_route(options)
                 alarming = emergency_reading(user_text, options)
@@ -2997,7 +2974,7 @@ def patient_voice():
                         alt_translation = route["translations"][1]
                 logger.info("patient_voice meta: mode=%s margin=%s emergency_override=%s", route["mode"], route["margin"], bool(alarming))
             else:
-                translated = gemini_translate(user_text, "English", stt_lang)   # Gemini off or no usable options
+                translated = translate_text(user_text, "English", stt_lang)   # translator off or no usable options
 
         # Nothing is trustworthy: ask them to repeat, with no AI call, no advice and nothing remembered.
         if mode == "unintelligible":
