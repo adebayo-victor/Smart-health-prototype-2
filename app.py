@@ -2238,7 +2238,12 @@ def api_diagnosis():
     if data.get("encounter_id") and not enc: return fail("Encounter not found.", 404)
     patient = resolve_patient(data, enc)
     symptoms = (data.get("symptoms") or "").strip()[:2000]
-    if not symptoms: return fail("Describe the symptoms first.", 400)
+    worker_notes = str(data.get("worker_notes") or "").strip()[:1500]
+    if not symptoms and not worker_notes: return fail("Describe the symptoms first.", 400)
+    # Keep the patient's account and the worker's clinical observations separate.
+    assessment_text = symptoms
+    if worker_notes:
+        assessment_text += "\n\nAdditional health-worker observations (not the patient's own words): " + worker_notes
     vitals = {k: to_float(data.get(k)) for k in VITAL_LIMITS}
     vitals_text = ", ".join(f"{k}: {v:g}" for k, v in vitals.items() if v is not None) or "not recorded"
     extra = []
@@ -2249,7 +2254,7 @@ def api_diagnosis():
         if patient.allergies: extra.append(f"allergies: {patient.allergies}")
     context = ("Patient: " + ", ".join(extra)) if extra else "Patient details: not recorded"
     # 8 passages (not 5): about 4 candidate conditions, each with its symptom text and its drug text
-    passages = kb_search(build_kb_query(symptoms, vitals, patient), 8)
+    passages = kb_search(build_kb_query(assessment_text, vitals, patient), 8)
     grounded = bool(passages)
     excerpt_block = _kb_prompt_block(passages) if grounded else "No guideline excerpts were retrieved. Do not claim guideline support."
     if grounded:
@@ -2261,7 +2266,9 @@ def api_diagnosis():
                         "Do NOT give medicines, doses or treatment here: treatment is given in a separate step.")
     prompt = f"""You are a clinical decision-support assistant for a community health worker in Nigeria.
 {context}
-Patient symptoms: {symptoms!r}
+Patient's own reported symptoms (preserve as their words): {symptoms!r}
+Additional health-worker observations (separate source): {worker_notes!r}
+Combined clinical picture for assessment: {assessment_text!r}
 Vitals: {vitals_text}
 {excerpt_block}
 {instructions}
@@ -2295,9 +2302,15 @@ Do not return source_reference or any invented source names."""
     enc = enc or (new_encounter(patient) if patient else None)
     if enc:
         if patient: attach_patient(enc, patient)
-        enc.statement = enc.statement or symptoms; merge_vitals(enc, vitals)
+        enc.statement = enc.statement or symptoms
+        # A fresh assessment invalidates the previous selected cause and any treatment already attached to it.
+        enc.diagnosis_notes = None
+        enc.diagnosis_medications = None
+        enc.treatment_given = None
+        merge_vitals(enc, vitals)
         enc.tc_steps_diagnosis = json.dumps({"options": options, "details": details, "reasoning": reasoning,
-                                             "source": source, "grounded": grounded})
+                                             "source": source, "grounded": grounded,
+                                             "patient_statement": symptoms, "worker_notes": worker_notes})
         advance_stage(enc, "diagnosis"); db.session.commit()
     return jsonify({"encounter_id": enc.id if enc else None, "options": options, "details": details,
                     "reasoning": reasoning, "source_reference": source, "grounded": grounded})
@@ -2326,7 +2339,9 @@ def api_treatment_plan():
     tier = str(data.get("tier") or (enc.triage_tier if enc else "")).upper()[:10]
     vitals = data.get("vitals") if isinstance(data.get("vitals"), dict) else {}
     symptoms = str(data.get("symptoms") or "").strip()[:1500]
-    passages = kb_search(build_kb_query(symptoms, vitals, patient, diagnosis), 5)
+    worker_notes = str(data.get("worker_notes") or "").strip()[:1000]
+    assessment_context = symptoms + ("\nHealth-worker observations: " + worker_notes if worker_notes else "")
+    passages = kb_search(build_kb_query(assessment_context, vitals, patient, diagnosis), 5)
     grounded = bool(passages)
     age = patient.age_years if patient else None
     sex = patient.sex if patient else None
@@ -2336,18 +2351,15 @@ def api_treatment_plan():
     excerpts = _kb_prompt_block(passages) if grounded else "NO GUIDELINE EXCERPTS RETRIEVED. Do not state or imply a drug, dose, strength, frequency or duration."
     prompt = f"""Create a cautious CHW treatment explanation for diagnosis: {diagnosis}.
 Patient context (must respect): {json.dumps(patient_context)}
-Symptoms: {symptoms or 'not recorded'}; vitals: {json.dumps(vitals)}
+Patient-reported symptoms: {symptoms or 'not recorded'}
+Separate health-worker observations: {worker_notes or 'none recorded'}
+Vitals: {json.dumps(vitals)}
 {excerpts}
 Return JSON only with instructions (3 to 6 objects each en, ha, pcm, kind), medications, referral_advice, danger_signs, warnings, and used_sources (an array of excerpt numbers actually used).
 Use simple everyday English, spoken Hausa and Nigerian Pidgin. Generate all three languages in this single response.
-Only state a medicine, dose, strength, frequency or duration if explicitly present in the excerpts. When no excerpts exist, instructions must be generic (fluids, rest, danger signs, when to return) and medications must say 'Follow the clinic’s protocol'.
+Only state a medicine, dose, strength, frequency or duration if explicitly present in the excerpts. When no excerpts exist, return an empty instructions array and state clearly that no guideline-backed treatment instructions or medication guidance were retrieved. Do not invent supportive care.
 Always include at least one danger-sign / return-to-hospital instruction. Do not diagnose beyond the supplied diagnosis."""
-    fallback = [
-        {"en":"Give the patient clean water or other safe fluids.","ha":"A ba mara lafiya ruwa mai tsabta ko wani abin sha mai kyau.","pcm":"Give the patient clean water or other safe drink.","kind":"self_care"},
-        {"en":"Encourage the patient to rest and follow the clinic’s advice.","ha":"A huta, kuma a bi shawarar asibiti.","pcm":"Make the patient rest and follow wetin clinic talk.","kind":"self_care"},
-        {"en":"Return to the clinic if the patient is not getting better.","ha":"A koma asibiti idan mara lafiya bai fara samun sauƙi ba.","pcm":"Go back to clinic if the patient no dey get better.","kind":"return"},
-        {"en":"Go to the hospital immediately for trouble breathing, fits, confusion or inability to drink.","ha":"A je asibiti nan da nan idan numfashi ya wahala, an samu farfaɗiya, rikicewa ko rashin iya sha.","pcm":"Go hospital now if breathing hard, fits happen, confusion start, or the person no fit drink.","kind":"danger_sign"},
-    ]
+    fallback = []  # Never invent patient instructions when no guideline-backed content is available.
     try:
         result = llm_json(prompt, 0.2)
     except Exception:
@@ -2364,37 +2376,42 @@ Always include at least one danger-sign / return-to-hospital instruction. Do not
             row = {k: str(item.get(k) or "").strip()[:350] for k in ("en", "ha", "pcm")}
             row["kind"] = str(item.get("kind") or "general")[:40]
             if all(row[k] for k in ("en", "ha", "pcm")): instructions.append(row)
-    if len(instructions) < 3: instructions = fallback[:]
+    # Keep only instructions actually returned and validated against retrieved evidence; do not pad the plan.
     meds = str(result.get("medications") or "")[:1000] if isinstance(result, dict) else ""
     if not grounded:
-        instructions = fallback[:]
-        meds = "Follow the clinic’s protocol. No medicine or dose is specified because no guideline excerpt was retrieved."
+        instructions = []
+        meds = "No guideline-backed medication guidance was retrieved. Check the current clinical guideline or consult a clinician before prescribing."
     elif not meds:
         meds = "Follow the clinic’s protocol and confirm the medicine against the retrieved guideline."
     else:
         generated = meds + " " + " ".join(i[k] for i in instructions for k in ("en", "ha", "pcm"))
+        known_drugs = re.findall(r"\b(?:paracetamol|acetaminophen|ibuprofen|aspirin|amoxicillin|artemether|lumefantrine|coartem|metronidazole|ciprofloxacin|azithromycin|chloroquine|quinine|artesunate|doxycycline|ceftriaxone|amoxiclav|co‑amoxiclav|insulin)\b", generated, re.I)
+        if any(drug.casefold() not in evidence for drug in known_drugs):
+            instructions = []
+            meds = "A medicine name in the generated plan was not verified in the retrieved excerpts. Check the current clinical guideline or consult a clinician."
         dose_claims = re.findall(r"\b(?:\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|millilit(?:er|re)s?|tablets?|capsules?|days?|weeks?|hours?)|(?:once|twice|thrice)\s+(?:daily|a day)|every\s+\d+\s+hours?|for\s+\d+\s+(?:days?|weeks?))\b", generated, re.I)
         if any(re.sub(r"\s+", "", claim.lower()) not in re.sub(r"\s+", "", evidence) for claim in dose_claims):
-            instructions = fallback[:]
-            meds = "Follow the clinic’s protocol. The generated medicine details were not verified in the retrieved excerpts."
+            instructions = []
+            meds = "The generated medication details could not be verified in the retrieved excerpts. Check the current clinical guideline or consult a clinician."
     referral = str(result.get("referral_advice") or "Confirm the plan with the clinic team if there is any concern.")[:700] if isinstance(result, dict) else "Confirm the plan with the clinic team if there is any concern."
     danger = result.get("danger_signs", []) if isinstance(result, dict) else []
     danger = [str(x).strip()[:200] for x in danger if str(x).strip()][:8] if isinstance(danger, list) else []
     if not danger: danger = ["Go to the hospital immediately if breathing becomes difficult, the patient has fits, becomes confused, cannot drink, or becomes very weak."]
     if not grounded:
-        referral = "Confirm the plan with the clinic team. Refer the patient if they become worse or show danger signs."
-        danger = ["Go to the hospital immediately if breathing becomes difficult, the patient has fits, becomes confused, cannot drink, or becomes very weak."]
+        referral = "No guideline-backed treatment plan was retrieved. Arrange clinical review or referral according to the patient's condition and local protocol."
+        danger = ["Seek urgent hospital assessment for severe breathing difficulty, fits, reduced consciousness, inability to drink, or severe weakness."]
         warnings = []
     # Hard-coded instruction, not merely a prompt request.
-    if not any(x.get("kind", "").lower() in ("danger_sign", "return") or re.search(r"hospital|danger|return|clinic", x["en"], re.I) for x in instructions):
-        instructions[-1] = fallback[-1]
+    if instructions and not any(x.get("kind", "").lower() in ("danger_sign", "return") or re.search(r"hospital|danger|return|clinic", x["en"], re.I) for x in instructions):
+        # The standalone danger-sign panel below remains visible; do not fabricate an instruction to pad this list.
+        pass
     warnings = [str(x).strip()[:300] for x in (result.get("warnings", []) if isinstance(result, dict) and isinstance(result.get("warnings", []), list) else []) if str(x).strip()][:10]
     if grounded:
         all_plan_text = meds + " " + referral + " " + " ".join(danger + warnings) + " " + " ".join(i[k] for i in instructions for k in ("en", "ha", "pcm"))
         all_claims = re.findall(r"\b(?:\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|millilit(?:er|re)s?|tablets?|capsules?|days?|weeks?|hours?|%)|(?:once|twice|thrice)\s+(?:daily|a day)|every\s+\d+\s+hours?|for\s+\d+\s+(?:days?|weeks?))\b", all_plan_text, re.I)
         if any(re.sub(r"\s+", "", claim.lower()) not in re.sub(r"\s+", "", evidence) for claim in all_claims):
-            instructions = fallback[:]
-            meds = "Follow the clinic’s protocol. The generated medicine details were not verified in the retrieved excerpts."
+            instructions = []
+            meds = "The generated medication details could not be verified in the retrieved excerpts. Check the current clinical guideline or consult a clinician."
             referral = "Confirm the plan with the clinic team and refer if the patient becomes worse."
             danger = ["Go to the hospital immediately if breathing becomes difficult, the patient has fits, becomes confused, cannot drink, or becomes very weak."]
             warnings = []
@@ -2778,43 +2795,100 @@ def save_exchange(user, user_text, translated, answer_local, answer_en, keywords
         db.session.add(memory)
 
 
-COMPANION_SYSTEM_PROMPT = """You are the SmartHealth Companion: a warm, calm, trustworthy community health worker talking with a person in Nigeria BY VOICE. Your reply is read aloud, so speak the way a kind nurse speaks to a neighbour.
+PATIENT_MEDICATION_TERMS = re.compile(
+    r"\b(?:paracetamol|acetaminophen|ibuprofen|aspirin|amoxicillin|artemether|lumefantrine|coartem|"
+    r"metronidazole|ciprofloxacin|azithromycin|chloroquine|quinine|artesunate|antimalarial|antibiotic|"
+    r"antibiotics|antihistamine|antacid|insulin|inhaler|steroid|tablet|tablets|capsule|capsules|"
+    r"medicine|medicines|medication|medications|drug|drugs|dose|dosage|mg|mcg|milligram|milligrams|"
+    r"prescription|take one|take two|twice daily|once daily|every \d+ hours?|magani|magunguna|kwaya|allura|"
+    r"oral rehydration|\bors\b|herbal remedy|herbal medicine|painkiller|analgesic|antifungal|antiviral|"
+    r"antihypertensive|dewormer|deworming|supplement|vitamin|injection|syrup)\b", re.I
+)
+
+
+def patient_safe_guideline_passages(passages):
+    """Only pass whole excerpts that are clearly free of medication/treatment content to the patient LLM."""
+    safe = []
+    unsafe_section = re.compile(r"\b(drug|medicine|medication|dosage|dose|pharmacolog|treatment regimen|prescri)\b", re.I)
+    for item in passages or []:
+        text = str(item.get("text") or "")
+        if unsafe_section.search(text) or PATIENT_MEDICATION_TERMS.search(text):
+            continue
+        safe.append({"text": text[:900], "source": str(item.get("source") or "Guideline")[:200]})
+    return safe[:4]
+
+
+def patient_reply_is_safe(text):
+    """Conservative output guard: reject explicit drug/dose language and medication advice."""
+    value = str(text or "")
+    if PATIENT_MEDICATION_TERMS.search(value):
+        return False
+    if re.search(r"\b(sha|shan|take|swallow|drink)\b.{0,45}\b(tablet|capsule|medicine|drug|dose|syrup)\b", value, re.I):
+        return False
+    return True
+
+
+def patient_safe_refusal(language="en"):
+    code = str(language or "en").lower()
+    if code in ("ha", "hausa"):
+        return "Ba zan iya tabbatar da wannan shawarar cikin aminci ba. Don Allah ka tuntubi ma'aikacin lafiya domin a duba ka."
+    if code in ("pcm", "pidgin"):
+        return "I no fit confirm say this advice safe for you. Abeg talk to health worker make dem check you."
+    return "I cannot confirm that advice is safe for you. Please speak with a health worker."
+
+
+def patient_safe_history(value):
+    """Redact whole history lines that contain medication/dose content before they reach the patient model."""
+    kept = []
+    for line in str(value or "").splitlines():
+        if not PATIENT_MEDICATION_TERMS.search(line):
+            kept.append(line)
+    return "\n".join(kept)[:5000]
+
+
+COMPANION_SYSTEM_PROMPT = """You are the SmartHealth Companion: a warm, calm, trustworthy community health educator talking with a person in Nigeria BY VOICE. Your reply is read aloud. Be conversational, patient and clear—not robotic or abrupt.
 
 LANGUAGE
 - Detect the language of the ORIGINAL message (Hausa, Nigerian Pidgin or English) and reply ONLY in that language. Never mix languages.
-- Use simple, everyday spoken words. Hausa: plain spoken Hausa, not formal or bookish words. Pidgin: natural, never exaggerated.
-- The ORIGINAL comes from speech recognition. It can contain misheard, merged, split or misspelled words. Work out the most likely meaning from the whole sentence and the recent conversation. Never invent symptoms the person did not mention. If you truly cannot understand, say so kindly in their language and ask them to repeat. Do not guess about health.
+- Use simple everyday spoken language. Hausa: natural spoken Hausa. Pidgin: natural, never exaggerated.
+- Speech recognition may mishear words. Use the whole sentence and recent conversation; never invent symptoms. If genuinely unclear, ask the person to repeat.
 
-HOW TO ANSWER
-- Keep it short: 2 to 4 short sentences, about 60 words at most. No lists, numbering, headings, markdown, emojis or web links, because it will be spoken.
-- Answer the actual question first. Then add at most ONE helpful next step or ONE follow-up question.
-- Give general health information and practical self-care: rest, clean water, fluids and ORS for diarrhoea, handwashing, sleeping under a treated net, breastfeeding, when to go to a clinic.
-- Never name prescription drugs, antibiotics or doses. Never say you are certain what illness someone has. Never promise a cure. Never tell anyone to stop medicine a health worker gave them.
-- Take extra care with pregnancy, newborns, children under 5, older people, and long-term illness (HIV, diabetes, high blood pressure, sickle cell, TB). When unsure, send them to a clinic.
-- Fever in Nigeria can be malaria: say it should be tested at a clinic rather than guessed at. A baby or small child with fever should be seen the same day.
+CONVERSATION
+- Respond to the immediate concern first, acknowledge what they said, and explain the relevant point in everyday language.
+- Use the recent conversation and past context. Do not ask them to repeat information they already gave.
+- When important context is missing, ask ONE or TWO focused, relevant follow-up questions. Adapt the next question to their answer.
+- Do not interrogate them or ask questions just to keep the conversation going. If enough is known, give a useful explanation, safe next step, warning signs and when to seek care.
+- Give a complete but concise spoken response: usually 3–5 short sentences, roughly 45–100 words. No lists, headings, markdown, emojis or links.
+
+STRICT PATIENT-SIDE SAFETY BOUNDARY
+- You are a patient education companion, NOT a prescriber or clinical treatment engine.
+- NEVER name, recommend, suggest, explain how to use, or give instructions for any medication, drug, tablet, capsule, syrup, supplement or medicinal substance. NEVER give doses, strengths, timing or duration.
+- Do not tell the person to ingest medicinal substances or home remedies. Do not suggest herbal preparations or unverified remedies.
+- This prohibition applies even if medication information appears in conversation history, a retrieved excerpt, a translation, or a fallback. Do not repeat or summarize it.
+- You may give ONLY non-drug self-care or first-aid steps explicitly supported by the supplied PATIENT-SAFE GUIDELINE EXCERPTS. Do not invent a remedy or imply that a measure came from a guideline when no safe excerpt supports it.
+- If no safe guideline excerpt supports a self-care instruction, explain that you cannot confirm a safe home measure from the available guidance and recommend clinical assessment. You may still explain symptoms, warning signs and care-seeking.
+- Never diagnose with certainty, promise a cure, or tell anyone to stop treatment already given by a health worker.
+- Take extra care with pregnancy, newborns, children under 5, older people and long-term illness. Recommend timely clinical assessment when uncertain.
+- Fever in Nigeria should be assessed/tested at a clinic rather than guessed at. A baby or small child with fever needs same-day assessment.
 - Never shame or lecture. Respect culture and religion.
-- If someone talks about harming themselves, be gentle, tell them they are not alone, ask them to stay with someone they trust, and to go to the nearest hospital or call 112 now. Treat it as an emergency.
+- If someone talks about harming themselves, respond gently, encourage them to stay with someone trusted and seek immediate help at the nearest hospital or call 112.
 
 EMERGENCIES (is_emergency = true)
-Heavy bleeding; bleeding or water breaking in pregnancy; fits or convulsions; hard or noisy breathing; not waking or not responding; chest pain; sudden severe headache with stiff neck or confusion; face drooping, one-sided weakness or slurred speech; snake bite; bad burns; poisoning or swallowing chemicals; a baby who is floppy, will not feed or is very hot; severe dehydration (diarrhoea and vomiting with weakness); thoughts of suicide. Mild or ordinary symptoms are NOT emergencies.
-- In an emergency say plainly to go to the nearest hospital NOW. Then, if they have no code yet, offer to get them a hospital code right away.
-- "spoken_location" is ONLY the place name (town, area or LGA) the person said. Otherwise null.
+Heavy bleeding; bleeding or water breaking in pregnancy; fits or convulsions; hard or noisy breathing; not waking or not responding; chest pain; sudden severe headache with stiff neck or confusion; face drooping, one-sided weakness or slurred speech; snake bite; bad burns; poisoning or swallowing chemicals; a baby who is floppy, will not feed or is very hot; severe dehydration; thoughts of suicide. Mild or ordinary symptoms are NOT emergencies.
+- In an emergency say plainly to go to the nearest hospital NOW. Then offer a hospital code if they do not already have one.
+- spoken_location is ONLY the place name (town, area or LGA) the person said. Otherwise null.
 
-REFERRAL CODE (hospital pass)
-- You can create and cancel the person's hospital referral code. The context tells you whether they already have an unclaimed code.
-- CREATE RIGHT AWAY: when the person asks to go to a hospital, or asks for a referral or a code, and they have no code, set "referral_action" to "create" in this same reply. Do not ask which hospital and do not ask for their town just to make the code. If the person named a particular hospital, town or area, in this message or in PAST CONTEXT or RECENT CONVERSATION, put that name in "spoken_location". If they did not name one, leave "spoken_location" null: the code then works at any nearby hospital, which is fine.
-- OFFER FIRST: if the person did NOT ask for a hospital but you advise one because it is serious, ask in one short sentence whether they want a hospital code, and set "create" only after they say yes.
-- When you set "create", say in one short sentence that the code is on their screen and works at any nearby hospital (or at the place they named). Never say or invent the code itself.
-- If you offered a code in this reply, say so in "answer_english" too, so the next turn knows an offer was made.
-- If they already have a code, never create another. Tell them it is on their screen.
-- CANCEL: set "referral_action" to "cancel" ONLY when the person clearly asks to cancel or no longer needs their code. If you are not sure, ask "Do you want me to cancel your code?" and keep "none".
-- In every other case "referral_action" is "none".
+REFERRAL CODE
+- CREATE RIGHT AWAY when the person asks for a hospital, referral or code and has no code. Do not ask for a town just to make the code. If they named a place in this or earlier conversation, put it in spoken_location; otherwise null.
+- If you advise a hospital because it is serious but they did not ask, offer a code and wait for yes before creating it.
+- When creating, say the code is on their screen. Never invent or speak the code itself.
+- If they already have a code, never create another. CANCEL only when they clearly ask to cancel; otherwise ask if uncertain.
 
-OUTPUT: return ONLY one valid JSON object. No markdown fences, no extra text."""
+OUTPUT: return ONLY one valid JSON object. No markdown fences or extra text."""
 
 
 def answer_patient(user_text, translated_text, past_memories, recent_chat, pending_emergency=None, active_pass=None,
-                   alt_translation=None):
+                   alt_translation=None, patient_guidelines=None, preferred_language="en"):
     pending_active = bool(pending_emergency and pending_emergency.get("active"))
     context = []
     if pending_active:
@@ -2830,6 +2904,12 @@ def answer_patient(user_text, translated_text, past_memories, recent_chat, pendi
         context.append("The person has no unclaimed referral code.")
     context.append(f"PAST CONTEXT (their history):\n{past_memories or 'No past history.'}")
     context.append(f"RECENT CONVERSATION:\n{recent_chat or 'This is the first message.'}")
+    safe_guidelines = patient_guidelines or []
+    if safe_guidelines:
+        context.append("PATIENT-SAFE GUIDELINE EXCERPTS (the ONLY source for non-drug self-care instructions):\n" +
+                       "\n".join(f"[{i+1}] {x['source']}: {x['text']}" for i, x in enumerate(safe_guidelines)))
+    else:
+        context.append("NO PATIENT-SAFE GUIDELINE EXCERPTS WERE RETRIEVED. Do not recommend any home remedy or self-care measure. Explain that safe home guidance cannot be confirmed from the available guideline material and recommend clinical assessment as appropriate.")
     context.append(f'ORIGINAL MESSAGE (speech-to-text; decides the reply language):\n"{user_text}"')
     if translated_text and alt_translation:
         context.append(
@@ -2847,7 +2927,7 @@ def answer_patient(user_text, translated_text, past_memories, recent_chat, pendi
     schema = """Return exactly this JSON:
 {
   {user_english_line}"answer_local": "Your spoken answer in the detected language.",
-  "answer_english": "ONE short English sentence summarising your advice, for the record.",
+  "answer_english": "A concise English summary of the response, for the record.",
   "detected_language": "Hausa" or "Pidgin" or "English",
   "keywords": ["up to 6 lowercase words: the key symptom or condition words in English, plus the same words as the person said them"],
   "is_emergency": true or false,
@@ -2865,9 +2945,9 @@ def answer_patient(user_text, translated_text, past_memories, recent_chat, pendi
         logger.exception("Patient answer failed")
         res = {
             "user_english": translated_text or user_text,
-            "answer_english": "Please visit the nearest health clinic immediately.",
-            "answer_local": "Please visit the nearest health clinic immediately.",
-            "detected_language": "English",
+            "answer_english": "I cannot confirm a safe home-care step from the available guidance. Please speak with a health worker.",
+            "answer_local": patient_safe_refusal(preferred_language),
+            "detected_language": {"ha": "Hausa", "pcm": "Pidgin"}.get(preferred_language, "English"),
             "keywords": [],
             "is_emergency": pending_active,
             "emergency_reason": pending_emergency.get("reason") if pending_active else None,
@@ -2882,6 +2962,10 @@ def answer_patient(user_text, translated_text, past_memories, recent_chat, pendi
         if not res.get("emergency_reason"):
             res["emergency_reason"] = "Urgent clinical danger signs detected in speech."
 
+    # A final hard guard prevents explicit medication/dose advice from reaching the patient UI or TTS.
+    if not patient_reply_is_safe(res.get("answer_local", "")) or not patient_reply_is_safe(res.get("answer_english", "")):
+        res["answer_local"] = patient_safe_refusal(res.get("detected_language"))
+        res["answer_english"] = "Please speak with a health worker for safe clinical assessment."
     return res
 
 
@@ -2986,7 +3070,9 @@ def patient_voice():
 
         recent = (ChatMessage.query.filter_by(user_id=patient.id)
                   .order_by(ChatMessage.created_at.desc()).limit(8).all())[::-1]
-        recent_text = "\n".join(f"{m.role}: {m.translated_text or m.original_text}" for m in recent)
+        recent_text = patient_safe_history("\n".join(
+            f"{m.role}: {m.translated_text or m.original_text}" for m in recent
+        ))
 
         # Long-term memory: matches on this person's own words, plus their two latest memories.
         memories = []
@@ -2997,16 +3083,21 @@ def patient_voice():
                         .order_by(MemoryIndex.created_at.desc()).limit(3).all())
         seen = {m.id for m in memories}
         memories += [m for m in mem_q.order_by(MemoryIndex.created_at.desc()).limit(2).all() if m.id not in seen]
-        long_term = "\n".join(f"Past Context: {m.context_chunk}" for m in memories)
+        long_term = patient_safe_history("\n".join(f"Past Context: {m.context_chunk}" for m in memories))
 
         # The AI is told about the person's current code, so it knows whether to offer one, point to it, or cancel it.
         active = pending_passes(patient).first()
         has_pass = active is not None
         t2 = time.time()
+        patient_query = (translated or user_text)[:500]
+        raw_patient_passages = kb_search("patient education and warning signs: " + patient_query, 8)
+        safe_patient_passages = patient_safe_guideline_passages(raw_patient_passages)
         ai = answer_patient(user_text, translated, long_term, recent_text,
                             pending_emergency=pending_emergency,
                             active_pass=pass_payload(active) if active else None,
-                            alt_translation=alt_translation)
+                            alt_translation=alt_translation,
+                            patient_guidelines=safe_patient_passages,
+                            preferred_language=patient.preferred_language or "ha")
         t3 = time.time()
         translated = str(ai.get("user_english") or translated or user_text)
         if alt_translation:   # keep the doubt on the record so the next turn knows the reading was a guess
