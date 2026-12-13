@@ -4,7 +4,7 @@ Flow of a patient encounter:
     translation -> triage -> diagnosis -> referral
 
 Pipeline for intake:
-    Whisper (Groq) transcribes  ->  GPT translates (TRANSLATION_MODEL)  ->  LiteLLM analyzes (TC / vitals / dialect)
+    Whisper (Groq) transcribes  ->  Qwen translates (TRANSLATION_MODEL)  ->  DeepSeek analyzes (TC / vitals / dialect)
 
 v5 CHW single-page app (templates/chw_app.html, served at /chw-app) talks to these routes. Every stage can run on
 its own: triage and diagnosis work without a patient (nothing is stored), and /api/save_encounter writes any
@@ -118,9 +118,9 @@ app.session_interface = AutoSecureSession()
 
 # Reasoning (analysis, diagnosis, treatment plan, companion answers) and translation use DIFFERENT models, but both go
 # through the same LiteLLM proxy (LITELLM_API_KEY / LITELLM_BASE_URL). Override either with env vars. If your proxy
-# names the OpenAI model differently (for example "openai/gpt-4o"), set TRANSLATION_MODEL to that name.
-LLM_MODEL = os.getenv("LLM_MODEL", "gemini/gemini-3.6-flash")   # LiteLLM analysis (stage 3)
-TRANSLATION_MODEL = os.getenv("TRANSLATION_MODEL", "gpt-4o")    # translation ONLY (stage 2)
+# exposes a different model ID, set the corresponding environment variable to the exact ID from /v1/models.
+LLM_MODEL = os.getenv("LLM_MODEL", "bedrock-deepseek-v3-2")   # CFA DeepSeek V3.2: clinical reasoning (stage 3)
+TRANSLATION_MODEL = os.getenv("TRANSLATION_MODEL", "bedrock-qwen-qwen3-235b-a22b-2507-v1-0")  # CFA Qwen3 235B: translation ONLY (stage 2)
 STAGES = ["translation", "triage", "diagnosis", "referral"]
 
 
@@ -365,7 +365,7 @@ with app.app_context():
 _groq = None
 _llm = None
 
-# ---- Translation (stage 2): an OpenAI GPT model reached through the same LiteLLM proxy as the reasoning model.
+# ---- Translation (stage 2): Qwen3 235B reached through the same LiteLLM proxy as the reasoning model.
 # It is used for translation ONLY. If it is switched off or fails, translate_text() returns None and each caller
 # falls back to the reasoning model (LLM_MODEL), so a translation outage never breaks the intake flow. ----
 TRANSLATION_TIMEOUT = float(os.getenv("TRANSLATION_TIMEOUT", "20"))
@@ -876,7 +876,7 @@ def _translator_chat(prompt, json_mode=False):
 
 
 def translate_text(text, target="English", lang_hint=None):
-    """Translate with the GPT translation model. Returns the translation, or None if it is off or failed.
+    """Translate with the configured translation model. Returns the translation, or None if it is off or failed.
 
     Callers decide what to do on None (the LiteLLM reasoning model is the fallback), so a translation outage
     never breaks the intake flow.
@@ -921,10 +921,10 @@ def translate_text(text, target="English", lang_hint=None):
         if not out:
             logger.warning("Translation model returned an empty translation.")
             return None
-        logger.info(f"GPT {target}: '{text[:60]}' -> '{out[:60]}'")
+        logger.info(f"Translation model ({TRANSLATION_MODEL}) {target}: '{text[:60]}' -> '{out[:60]}'")
         return out
     except Exception as e:
-        logger.error(f"GPT translation failed ({e}).")
+        logger.error(f"Translation model ({TRANSLATION_MODEL}) failed ({e}).")
         return None
 
 
@@ -965,7 +965,7 @@ def translation_options(text, lang_hint=None):
         data = parse_json_reply(_translator_chat(prompt, json_mode=True))
         rows = [(str(r["text"]).strip().strip('"\''), float(r["confidence"])) for r in data["options"]]
     except Exception as e:
-        logger.error(f"GPT translation options failed ({e}).")
+        logger.error(f"Translation model ({TRANSLATION_MODEL}) options failed ({e}).")
         return None, None
 
     rows = sorted((r for r in rows if r[0] and r[1] >= 0), key=lambda r: r[1], reverse=True)[:3]
@@ -975,7 +975,7 @@ def translation_options(text, lang_hint=None):
         return None, None
     options = [{"text": t, "confidence": round(c * 100 / total)} for t, c in rows]
     lang = str(data.get("language") or "").strip().lower()
-    logger.info("GPT options (confidence): %s", [o["confidence"] for o in options])
+    logger.info("Translation options (confidence): %s", [o["confidence"] for o in options])
     return options, (lang if lang in ("ha", "pcm", "en") else None)
 
 
@@ -1910,8 +1910,8 @@ def translate_audio():
             return fail("The speech service is busy. Wait a moment and try again.", 429, e)
         return fail("Could not transcribe the audio. Check connection and try again.", 502, e)
 
-    # STAGE 2: GPT translates. None means the translation model is unavailable, and LiteLLM translates in stage 3.
-    # With meta-reasoning on, GPT offers 3 ranked readings and decide_route() picks what to do with them:
+    # STAGE 2: Qwen translates. None means the translation model is unavailable, and DeepSeek translates in stage 3.
+    # With meta-reasoning on, Qwen offers 3 ranked readings and decide_route() picks what to do with them:
     # confident -> the top reading, exactly as before; ambiguous -> two readings, each with its own TC checks;
     # unintelligible -> ask for a new recording. No usable options -> the original single translation.
     t1 = time.time()
@@ -1990,7 +1990,7 @@ def translate_audio():
 
     # Never let the model rewrite the transcript: the record must hold exactly what was heard.
     data["statement"] = raw_text
-    # The GPT translation wins; the LiteLLM translation is only used when the translation model was unavailable.
+    # The Qwen translation wins; the DeepSeek translation is only used when the translation model was unavailable.
     data["translation"] = translation or data.get("translation") or raw_text
 
     if not data.get("tc_actions"):
