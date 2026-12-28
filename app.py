@@ -2349,16 +2349,24 @@ def api_treatment_plan():
     allergies = str(patient.allergies or "") if patient else ""
     patient_context = {"age_years": age, "sex": sex, "pregnant": pregnant, "allergies": allergies or "none recorded", "tier": tier or "unknown"}
     excerpts = _kb_prompt_block(passages) if grounded else "NO GUIDELINE EXCERPTS RETRIEVED. Do not state or imply a drug, dose, strength, frequency or duration."
-    prompt = f"""Create a cautious CHW treatment explanation for diagnosis: {diagnosis}.
-Patient context (must respect): {json.dumps(patient_context)}
-Patient-reported symptoms: {symptoms or 'not recorded'}
-Separate health-worker observations: {worker_notes or 'none recorded'}
-Vitals: {json.dumps(vitals)}
-{excerpts}
-Return JSON only with instructions (3 to 6 objects each en, ha, pcm, kind), medications, referral_advice, danger_signs, warnings, and used_sources (an array of excerpt numbers actually used).
-Use simple everyday English, spoken Hausa and Nigerian Pidgin. Generate all three languages in this single response.
-Only state a medicine, dose, strength, frequency or duration if explicitly present in the excerpts. When no excerpts exist, return an empty instructions array and state clearly that no guideline-backed treatment instructions or medication guidance were retrieved. Do not invent supportive care.
-Always include at least one danger-sign / return-to-hospital instruction. Do not diagnose beyond the supplied diagnosis."""
+    prompt = f"""You are generating a clinical treatment plan for a trained Community Health Worker (CHW) in Nigeria, NOT for the patient directly.
+        Diagnosis: {diagnosis}
+        Patient context (must respect): {json.dumps(patient_context)}
+        Patient-reported symptoms: {symptoms or 'not recorded'}
+        Separate health-worker observations: {worker_notes or 'none recorded'}
+        Vitals: {json.dumps(vitals)}
+        {excerpts}
+        
+        INSTRUCTIONS FOR THE CHW:
+        - Provide specific CLINICAL ACTIONS the CHW should take (e.g., check specific vitals, assess airway, time seizure duration, administer standing-order medications if applicable, prepare for referral).
+        - Do NOT give generic patient-facing first aid (like "do not put anything in mouth"). Give professional clinical guidance appropriate for a health worker's scope of practice.
+        - For medications: List the specific drug names and dosages from the guidelines so the CHW knows the standard protocol. Clearly state if the CHW can administer it under standing orders or if it requires a doctor's prescription.
+        - Use clear, professional language suitable for a health worker, translated into simple spoken Hausa and Nigerian Pidgin for their understanding.
+        
+        Return JSON only with instructions (3 to 6 objects each en, ha, pcm, kind), medications, referral_advice, danger_signs, warnings, and used_sources (an array of excerpt numbers actually used).
+        Generate all three languages in this single response.
+        Only state a medicine, dose, strength, frequency or duration if explicitly present in the excerpts. When no excerpts exist, return an empty instructions array and state clearly that no guideline-backed treatment instructions were retrieved.
+        Always include at least one danger-sign / return-to-hospital instruction. Do not diagnose beyond the supplied diagnosis."""
     fallback = []  # Never invent patient instructions when no guideline-backed content is available.
     try:
         result = llm_json(prompt, 0.2)
