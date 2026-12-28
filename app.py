@@ -120,7 +120,7 @@ app.session_interface = AutoSecureSession()
 # through the same LiteLLM proxy (LITELLM_API_KEY / LITELLM_BASE_URL). Override either with env vars. If your proxy
 # exposes a different model ID, set the corresponding environment variable to the exact ID from /v1/models.
 LLM_MODEL = os.getenv("LLM_MODEL", "bedrock-deepseek-v3-2")   # CFA DeepSeek V3.2: clinical reasoning (stage 3)
-TRANSLATION_MODEL = os.getenv("TRANSLATION_MODEL", "bedrock-qwen-qwen3-235b-a22b-2507-v1-0")  # CFA Qwen3 235B: translation ONLY (stage 2)
+TRANSLATION_MODEL = os.getenv("TRANSLATION_MODEL", "bedrock-qwen-qwen3-next-80b-a3b")  # CFA Qwen3 235B: translation ONLY (stage 2)
 STAGES = ["translation", "triage", "diagnosis", "referral"]
 
 
